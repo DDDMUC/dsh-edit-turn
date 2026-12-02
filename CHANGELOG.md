@@ -2,6 +2,25 @@
 
 ## 中文
 
+**0.6.5** —— 压缩内核：`image/offload` 的 targets 与改写记录不再悬空。
+
+- 问题一：`remapSeqFields` 只认 `/Seq$/`、`/Seqs$/`、`/Range$/` 和三个具名字段。
+  `image/offload` 的 `data.targets[].seq` 是小写 `seq`，三条规则都够不着 ——
+  **重编之后 target 仍停在旧编号**，宿主逐条校验时报
+  `image/offload: target seq N is not a current surface node`。
+  现在逐项重编：映射不到的项丢掉，全丢则整条 offload 一起丢（它只是投影记账）。
+- 问题二：`image/offload` 不在 `RELATIONSHIP_TYPES` 里，`renumber` 于是把它归进
+  `head`、搬到整份日志最前。那一刻节点栈还是空的，`pruneOffloadTargets` 把它的
+  每一项都判成「已失效」，**整条记录连同 target 集体消失**。现在它留在原位。
+  两处缺一不可：只修 remap，记录仍会被搬到最前并判死；只修位置，target 仍是旧编号。
+- 问题三：`plugin:dsh-edit-turn/patch` 的 `data.targets[].seq` 是同一个盲点，也补上了。
+  它与 offload 的区别在"全丢"：offload 全丢就丢整条，patch 记录**不能整条丢**
+  （校验器要求 targets 非空，丢一份改写记录比留一条空记录更糟）。
+- 兜底分支（`tryFinish` 的「先 prune 再 renumber」）因此也不再需要改：remap 修好之后，
+  prune 在旧空间认得出活着的 target，renumber 再把它们一起前移，与正常路径结果一致。
+
+新增 5 条回归测试，覆盖三种情形（编号前移后仍跟随、悬空项被丢掉、全丢时两类记录的差别）。
+
 **0.6.4** —— 宿主不再被 `/state` 的重复解码拖垮。
 
 - `/state` 先问宿主要内存快照（`session.snapshotEvents()`），只有冷会话才走

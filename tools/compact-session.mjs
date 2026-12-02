@@ -1958,6 +1958,16 @@ export function planUnloadableDrops(events) {
  * - `*Range` 对象：`start`/`end` 一起重编，任一端没了就删掉该字段；
  * - `throughSeq` 特殊：它是投递标记的"投到哪一条"，目标没了这条事件就没意义，
  *   由调用方整条丢弃（返回 `{ drop: true }`）。
+ * - `image/offload` 的 `data.targets[].seq`：键名是小写 `seq`，既不以 `Seq` 结尾
+ *   也不是数组名，上面三条规则都够不着它 —— 重编之后它仍停在旧编号，宿主会报
+ *   `target seq N is not a current surface node`。逐项重编，映射不到的丢掉；
+ *   全丢则整条 offload 一起丢（它只是投影记账）。
+ * - `plugin:dsh-edit-turn/patch` 的 `data.targets[].seq`：同一个键名，形状是
+ *   `{seq, blockIndex, kind, text}`，指向被改写块所在的那条 assistant 消息。它和
+ *   offload 一样是小写 `seq`，同样够不着上面三条规则。区别在"全丢"的处理：
+ *   offload 全丢就丢整条（它是投影记账），而 patch 记录**不能整条丢** —— 校验器
+ *   要求 `targets must be a nonempty array`，丢光就等于丢掉了用户的改写记录。
+ *   所以这里逐项重编，映射不到的项丢掉；但记得调用方要能接受空数组。
  *
  * @param {unknown} value - 待处理的子树。
  * @param {(seq: number) => number|null} remap - 旧 seq → 新 seq。
@@ -1966,11 +1976,17 @@ export function planUnloadableDrops(events) {
 /** 不以 `Seq` 结尾、但同样是本会话 seq 的字段（我们自己的插件写的）。 */
 const SEQ_FIELD_NAMES = new Set(['logFrom', 'logTo', 'rerunTurnEnd'])
 
-function remapSeqFields(value, remap) {
+/**
+ * dsh-edit-turn 的块改写记录。`data.targets[].seq` 指向被改写块所在的那条
+ * assistant 消息，重编后必须跟着走，否则记录挂在一条不存在的事件上。
+ */
+const PATCH_EVENT_TYPE = 'plugin:dsh-edit-turn/patch'
+
+function remapSeqFields(value, remap, eventType) {
   if (Array.isArray(value)) {
     const out = []
     for (const item of value) {
-      const result = remapSeqFields(item, remap)
+      const result = remapSeqFields(item, remap, eventType)
       if (result.drop) return { value, drop: true }
       out.push(result.value)
     }
@@ -1995,6 +2011,36 @@ function remapSeqFields(value, remap) {
       out[key] = moved
       continue
     }
+    if (eventType === PATCH_EVENT_TYPE && key === 'targets' && Array.isArray(item)) {
+      // 改写记录：逐项重编，映射不到的项丢掉。**不能**在这里返回 drop —— 校验器
+      // 要求 targets 非空，整份记录丢了比留一条空的更糟；调用方会决定怎么办。
+      const movedPatchTargets = []
+      for (const target of item) {
+        const seq = target !== null && typeof target === 'object' ? target.seq : undefined
+        if (!Number.isSafeInteger(seq)) continue
+        const next = remap(seq)
+        if (next === null) continue
+        movedPatchTargets.push({ ...target, seq: next })
+      }
+      out[key] = movedPatchTargets
+      continue
+    }
+    if (eventType === 'image/offload' && key === 'targets' && Array.isArray(item)) {
+      const moved = []
+      for (const target of item) {
+        const seq = target !== null && typeof target === 'object' ? target.seq : undefined
+        if (!Number.isSafeInteger(seq)) continue
+        const next = remap(seq)
+        if (next === null) continue
+        moved.push({ ...target, seq: next })
+      }
+      // 全丢：这条 offload 没有任何活着的 target 了，和"删掉它"等价（它只是投影
+      // 记账，不参与模型视图）。不 drop 的话会留下一条 targets 为空的记录，
+      // 宿主对空 targets 的处理没有约定，别赌。
+      if (moved.length === 0) return { value, drop: true }
+      out[key] = moved
+      continue
+    }
     if (SEQ_FIELD_NAMES.has(key) && Number.isSafeInteger(item)) {
       const moved = remap(item)
       if (moved !== null) out[key] = moved
@@ -2011,7 +2057,7 @@ function remapSeqFields(value, remap) {
       if (start !== null && end !== null) out[key] = { ...item, start, end }
       continue
     }
-    const nested = remapSeqFields(item, remap)
+    const nested = remapSeqFields(item, remap, eventType)
     if (nested.drop) return { value, drop: true }
     out[key] = nested.value
   }
@@ -2043,6 +2089,11 @@ export function renumber(events) {
     // （create/edit 必须排在被它放行的那一轮之前）。归到 head 会被搬到整份日志最前，
     // 那一轮就成了孤儿，所以必须留在 body 原位。
     'goal/change',
+    // `image/offload` 的 targets 指向的是**它那一刻的表面节点**（宿主逐条校验
+    // `target seq N is not a current surface node`）。归到 head 会被搬到整份日志
+    // 最前，那一刻节点栈还是空的，于是 pruneOffloadTargets 把它的每一项都判成
+    // 「已失效」、整条删掉 —— 卸载记账连同它的 target 集体消失。它必须留在原位。
+    'image/offload',
   ])
   const head = events.filter((e) => !RELATIONSHIP_TYPES.has(e.type))
   const body = events.filter((e) => RELATIONSHIP_TYPES.has(e.type))
@@ -2191,7 +2242,7 @@ export function renumber(events) {
       }
       // 所有"指向别的 seq"的字段统一重编（throughSeq / headerSeq / originalSeq /
       // promptSeq / messageSeqs / shadowedSeqs / shadowedRange …）。
-      const remapped = remapSeqFields(data, remap)
+      const remapped = remapSeqFields(data, remap, event.type)
       if (remapped.drop) {
         // 这条事件引用了一条已经被裁掉的事件（例如投递标记的 throughSeq），
         // 它自己也就没有意义了 —— 整条丢掉，而不是留下一条悬空引用。
@@ -2315,7 +2366,7 @@ export function renumber(events) {
     // 后面的 seq 整体前移，只补几个硬编码字段会让 promptSeq、originalSeq 这类
     // 字段停在旧编号上（实测偏差 73 —— 正好是丢掉的投递记录数）。
     if (next.data !== undefined && next.data !== null) {
-      const remapped = remapSeqFields(next.data, finalRemap)
+      const remapped = remapSeqFields(next.data, finalRemap, next.type)
       if (!remapped.drop) next.data = remapped.value
     }
     if (next.data?.shadowedRange !== undefined && next.type === 'compaction/summary') {
@@ -2462,7 +2513,7 @@ export function renumber(events) {
     for (const event of current) {
       const next = { ...event, seq: map.get(event.seq) }
       if (next.data !== undefined && next.data !== null) {
-        const remapped = remapSeqFields(next.data, remap)
+        const remapped = remapSeqFields(next.data, remap, next.type)
         if (remapped.drop) { dropped += 1; continue }
         next.data = remapped.value
       }

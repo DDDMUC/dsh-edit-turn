@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { foldSurface, rewrite, derivedHistory, snapToTurnStart, renumberLifecycle, assertHostLoadable, planUnloadableDrops, seededHeaderFor, titleSurvivesCut, dropUnsatisfiableTitles } from '../tools/compact-session.mjs'
+import { foldSurface, rewrite, derivedHistory, snapToTurnStart, renumberLifecycle, assertHostLoadable, planUnloadableDrops, seededHeaderFor, titleSurvivesCut, dropUnsatisfiableTitles, renumber, pruneOffloadTargets } from '../tools/compact-session.mjs'
 
 /**
  * 造一份最小日志：一条用户消息、一条助手回复、再一条用户消息。
@@ -234,4 +234,126 @@ test('标题：引用撑不住就不留，用户标题永远留得住', () => {
   assert.equal(titleSurvivesCut(user), true)
   const events = [fallback, user]
   assert.deepEqual(dropUnsatisfiableTitles(events), [user])
+})
+
+test('renumber remaps image/offload targets and leaves the record where it stood', () => {
+  // `image/offload` 的 targets 指向**它那一刻**的表面节点（`data.targets[].seq`）；
+  // 键名是小写 `seq`，/Seq$/ 与 /Seqs$/ 都够不着，所以过去它被原样复制。
+  // 重编之后 target 停在旧编号，宿主报 `target seq N is not a current surface node`。
+  const log = [
+    { type: 'turn/start', seq: 1, data: { turn: 1 } },
+    { type: 'user/message', seq: 2, surfaceOp: 'append', data: { message: { role: 'user', content: [{ type: 'text', text: 'q1' }] } } },
+    { type: 'assistant/message', seq: 3, surfaceOp: 'append', data: { message: { role: 'assistant', content: [{ type: 'text', text: 'r1' }] } } },
+    { type: 'turn/end', seq: 4, data: { turn: 1 } },
+    { type: 'turn/start', seq: 5, data: { turn: 2 } },
+    { type: 'user/message', seq: 6, surfaceOp: 'append', data: { message: { role: 'user', content: [{ type: 'text', text: 'q2' }] } } },
+    { type: 'assistant/message', seq: 7, surfaceOp: 'append', data: { message: { role: 'assistant', content: [{ type: 'text', text: 'r2' }] } } },
+    { type: 'image/offload', seq: 8, surfaceOp: 'append', data: { targets: [{ seq: 2 }, { seq: 6 }] } },
+    { type: 'turn/end', seq: 9, data: { turn: 2 } },
+    // 一条不属于 turn 的记录：它被搬到最前，让后面每一条都前移一位
+    { type: 'plugin/record', seq: 10, data: {} },
+  ]
+  const renamed = renumber(log)
+  const offload = renamed.events.find((event) => event.type === 'image/offload')
+  assert.ok(offload, 'the offload record survived renumbering')
+  // 期望值按"目标事件落在哪个新编号"算，不写死数字：renumber 会重排，把
+  // 事件挪到哪一位取决于 head 的构成。
+  const newSeqOf = (oldSeq) => {
+    const source = log.find((event) => event.seq === oldSeq)
+    const twin = renamed.events.find(
+      (event) => event.type === source.type && JSON.stringify(event.data) === JSON.stringify(source.data),
+    )
+    return twin === undefined ? undefined : twin.seq
+  }
+  assert.deepEqual(
+    offload.data.targets.map((target) => target.seq).sort((a, b) => a - b),
+    [newSeqOf(2), newSeqOf(6)].sort((a, b) => a - b),
+    'both targets moved with the events they point at',
+  )
+  // 位置同样是契约：targets 指向"这条记录那一刻"的表面节点，搬到最前会让那一刻
+  // 的节点栈为空，pruneOffloadTargets 于是把整条记录判死。
+  const order = renamed.events.map((event) => event.type)
+  const offloadAt = order.indexOf('image/offload')
+  assert.ok(
+    order.indexOf('user/message') < offloadAt,
+    'the offload record still stands after the messages it points at',
+  )
+  const pruned = pruneOffloadTargets(renamed.events)
+  assert.equal(pruned.removed, 0, 'the record was not mistaken for a dangling one')
+  assert.equal(pruned.pruned, 0, 'no target was dropped')
+})
+
+test('a target that no longer exists is dropped, the record itself kept', () => {
+  const log = [
+    { type: 'turn/start', seq: 1, data: { turn: 1 } },
+    { type: 'user/message', seq: 2, surfaceOp: 'append', data: { message: { role: 'user', content: [{ type: 'text', text: 'q1' }] } } },
+    { type: 'assistant/message', seq: 3, surfaceOp: 'append', data: { message: { role: 'assistant', content: [{ type: 'text', text: 'r1' }] } } },
+    { type: 'turn/end', seq: 4, data: { turn: 1 } },
+    // seq 99 从未存在：这一项必须被丢掉，其余照留
+    { type: 'image/offload', seq: 5, surfaceOp: 'append', data: { targets: [{ seq: 2 }, { seq: 99 }] } },
+  ]
+  const renamed = renumber(log)
+  const offload = renamed.events.find((event) => event.type === 'image/offload')
+  assert.ok(offload, 'the record survives when at least one target is alive')
+  // seq 2 的那条 user/message 重编后落到 seq 1；seq 99 从未存在，被丢掉。
+  const survivor = renamed.events.find((event) => event.type === 'user/message')
+  assert.deepEqual(
+    offload.data.targets.map((target) => target.seq),
+    [survivor.seq],
+    'the dangling target was dropped, the living one followed its event',
+  )
+})
+
+test('a record whose every target is gone is itself dropped', () => {
+  const log = [
+    { type: 'turn/start', seq: 1, data: { turn: 1 } },
+    { type: 'user/message', seq: 2, surfaceOp: 'append', data: { message: { role: 'user', content: [{ type: 'text', text: 'q1' }] } } },
+    { type: 'turn/end', seq: 3, data: { turn: 1 } },
+    { type: 'image/offload', seq: 4, surfaceOp: 'append', data: { targets: [{ seq: 99 }] } },
+  ]
+  const renamed = renumber(log)
+  assert.equal(
+    renamed.events.some((event) => event.type === 'image/offload'),
+    false,
+    'an offload record with no living target carries no information',
+  )
+})
+
+test('renumber remaps a block-rewrite record onto the message it addresses', () => {
+  // `plugin:dsh-edit-turn/patch` 的 `data.targets[].seq` 指向被改写块所在的
+  // assistant 消息。它和 image/offload 一样是小写 `seq`，过去被原样复制，
+  // 重编之后记录挂在一条不存在（或不相干）的事件上。
+  const log = [
+    { type: 'session/title', seq: 1, data: { title: 't' } },
+    { type: 'turn/start', seq: 2, data: { turn: 1 } },
+    { type: 'user/message', seq: 3, surfaceOp: 'append', data: { message: { role: 'user', content: [{ type: 'text', text: 'q' }] } } },
+    { type: 'assistant/message', seq: 4, surfaceOp: 'append', data: { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'r' }] } } },
+    { type: 'turn/end', seq: 5, data: { turn: 1 } },
+    { type: 'plugin:dsh-edit-turn/patch', seq: 6, surfaceOp: 'append', data: { version: 1, targets: [{ seq: 4, blockIndex: 0, kind: 'text', text: '改过的' }] } },
+  ]
+  const renamed = renumber(log)
+  const record = renamed.events.find((event) => event.type === 'plugin:dsh-edit-turn/patch')
+  const assistant = renamed.events.find((event) => event.type === 'assistant/message')
+  assert.ok(record && assistant)
+  assert.equal(record.data.targets[0].seq, assistant.seq, 'the record follows the message it addresses')
+  // 记录本身不能被丢掉：校验器要求 targets 非空，丢一份改写记录比留一条空记录更糟。
+  assert.ok(Array.isArray(record.data.targets) && record.data.targets.length > 0)
+  assert.equal(record.data.targets[0].blockIndex, 0)
+  assert.equal(record.data.targets[0].kind, 'text')
+  assert.equal(record.data.targets[0].text, '改过的')
+})
+
+test('a block-rewrite record survives even when every target is gone', () => {
+  // 与 offload 的关键差别：offload 全丢就丢整条，patch 记录不能 —— 它承载用户的
+  // 改写文本，丢了就丢了内容。留一条空 targets 让调用方去处理。
+  const log = [
+    { type: 'turn/start', seq: 1, data: { turn: 1 } },
+    { type: 'user/message', seq: 2, surfaceOp: 'append', data: { message: { role: 'user', content: [{ type: 'text', text: 'q' }] } } },
+    { type: 'turn/end', seq: 3, data: { turn: 1 } },
+    { type: 'plugin:dsh-edit-turn/patch', seq: 4, surfaceOp: 'append', data: { version: 1, targets: [{ seq: 99, blockIndex: 0, kind: 'text', text: 'x' }] } },
+  ]
+  const renamed = renumber(log)
+  const record = renamed.events.find((event) => event.type === 'plugin:dsh-edit-turn/patch')
+  assert.ok(record, 'the rewrite record is never dropped')
+  assert.deepEqual(record.data.targets, [], 'its dangling target is dropped, the record is kept')
 })
