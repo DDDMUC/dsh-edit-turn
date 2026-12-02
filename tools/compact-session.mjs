@@ -1091,7 +1091,7 @@ function sameVisible(left, right) {
   // 受保护的系统提示词），而那条在原日志里往往是被 checkpoint 遮蔽的 —— 于是原视图
   // 里 0 条、产物里 1 条。这不是"内容变了"，是把合法副本摆到了宿主要求的位置上。
   // 要求两边条数相等，等于让所有「原视图没有 system」的会话永远裁不动
-  // （实测 session-9c6d39ac：9 个窗口、45419 条，每次都被这条闸门撤销）。
+  // （实测有的会话有数个窗口、数万条，每次都被这条闸门撤销）。
   // 所以判据是「原视图的每一条 system 都在产物里」，多出来的那条放行。
   if (right.system.length < left.system.length) return false
   const remaining = [...right.system].sort()
@@ -1106,8 +1106,7 @@ function sameVisible(left, right) {
 export function keepLastWindows(events, keep) {
   // 闸门要比的是「**原始**日志的模型视图」。`alignReplaceRanges` 会就地改写
   // `events` 里的 surfaceOp，改完之后再 fold 出来的视图已经不是原日志的视图了 ——
-  // 拿它当基准等于让受检者给自己打分：实测 25515ab4 因此被误判（重锚后 594 条 vs
-  // 真实的 593 条），整次裁剪被撤销，cutSeq 返回 null，界面却还在说"该裁、能丢 54%"。
+  // 拿它当基准等于让受检者给自己打分：实测因此被误判（重锚后与真实值差一条），整次裁剪被撤销，cutSeq 返回 null，界面却还在说"该裁、能丢 54%"。
   // 快照只用于闸门，后面的计算仍然在 `events` 上做（那份会被就地改）。
   const gateEvents = structuredClone(events)
   const windows = windowsOf(events)
@@ -1163,7 +1162,7 @@ export function keepLastWindows(events, keep) {
   // 有正文的新版本，于是原表面上它不在——宿主接受，因为没有 system 出现也算合法）。
   // 但裁剪之后，后面那些 system/replace 可能一起被切走，产物表面就由一条
   // `assistant/message` 打头，宿主的加载器直接拒收
-  // （`requires a protected first surface head`，实测 25515ab4 / 50d48342）。
+  // （`requires a protected first surface head`，实测多份会话都撞过）。
   // 它不占模型视图（原日志里本来就被遮蔽），留着只是让产物的首个表面节点合法。
   const firstSystemAppend = events.find((e) => e.type === 'system/message' && e.surfaceOp === 'append')
   if (firstSystemAppend !== undefined) keepSeq.add(firstSystemAppend.seq)
@@ -1171,7 +1170,7 @@ export function keepLastWindows(events, keep) {
   // fork 的继承标记必须保住。`header.isSeeded === true` 的日志靠最后一条
   // `session/end-seed {inherited:true}` 声明"我继承了前 N 条"，它通常落在最早的
   // 那一窗里；窗口裁剪只留 `seq >= cutSeq`，会把这个标记本身删掉，宿主立刻报
-  // `isSeeded 的会话缺少 inherited end-seed 标记`（实测 72e19985 的标记在 seq 4428，
+  // `isSeeded 的会话缺少 inherited end-seed 标记`（实测标记位置很靠后，
   // 切点 9554，整次裁剪被拒）。它不占模型视图，留着只多一行。
   const inheritedSeed = events.filter((e) => e.type === 'session/end-seed' && e.data?.inherited === true).pop()
   if (inheritedSeed !== undefined) keepSeq.add(inheritedSeed.seq)
@@ -1265,7 +1264,7 @@ export function keepLastWindows(events, keep) {
 
   // 活下来的 replace 的区间端点必须落在保留集里。端点被切走的话，`renumber` 会把它
   // 降级成 `append`，被它遮蔽的那段历史就重新露到模型眼前 —— 表面直接膨胀（实测
-  // 5a2d5cc6 的 ck 4165 因此让 1257 条涨到 1747 条）。所以在重锚之前先把缺失的端点
+  // 有的会话因此让可见条数多出一大截）。所以在重锚之前先把缺失的端点
   // 补进保留集：保住整条 replace，`alignReplaceRanges` 就没有机会再去重锚它。
   for (let round = 0; round < 8; round += 1) {
     let added = false
@@ -1289,12 +1288,12 @@ export function keepLastWindows(events, keep) {
   // `/goal` 的投影是从**整份日志**折叠出来的，被 checkpoint 遮蔽的事件同样参与；
   // 砍掉任何一条都会让该会话的 /goal 永久失败（插件早先就为此加过
   // `assertNoGoalEventsDropped` 硬拦截）。它们不占模型视图，留着只是几十到几百行
-  // 记账。实测 session-9c6d39ac 523 条 goal 事件里 414 条本来就被遮蔽，全部保留
-  // 之后仍能从 45523 条裁到 ~6500 条。
+  // 记账。实测近半数 goal 事件本来就被遮蔽，全部保留
+  // 之后仍能从数万条裁到数千条。
   //
   // 但**只保留 goal 是不够的**：它们原本可能正是被 checkpoint 的 replace 遮蔽着，
   // 而那条 replace 的端点落在被裁掉的窗口里。只留 goal、不留遮蔽者，它们就会
-  // **露到表面上** —— 模型看到原本看不到的内容，硬闸门必然拒绝（实测 25515ab4：
+  // **露到表面上** —— 模型看到原本看不到的内容，硬闸门必然拒绝（实测：
   // 原表面 655、产物 1138，首个差异就是一条 goal user/message）。
   //
   // 所以做**向上闭包**：把每条 goal 事件在原日志里的遮蔽者（那条 replace 事件）
@@ -1347,7 +1346,7 @@ export function keepLastWindows(events, keep) {
   //
   // 有些会话（典型的"深压缩后继续使用"）结构是这样的：4~9 个 checkpoint，
   // 每个都遮蔽着它之前一大段历史，而**模型现在看得见的内容全在最后一个
-  // checkpoint 附近**（实测 25515ab4：655 个可见节点全在 seq 15103..17293，
+  // checkpoint 附近**（实测数百个可见节点集中在一段连续区间，
   // 前面 4 个 checkpoint 遮蔽的东西一条都不可见）。
   //
   // 这种会话按窗口数切（`checkpointTailStart`）永远过不了硬闸门：只要删掉任何
@@ -1355,16 +1354,16 @@ export function keepLastWindows(events, keep) {
   // 但换个切法就成立：**从"第一个可见节点所在的 turn"整段切下去**，
   // 再把最后一个 checkpoint 的替身区间重锚到新起点（让它继续压住新起点后面
   // 那一段本不该可见的内容），最后清掉几条端点彻底失效的小 replace。
-  // 实测这样切出来模型视图逐条不变、窗数 1。
+  // 实测这样切出来模型视图逐条不变、窗数为 1。
   // ── 兜底：按「模型当前真正看得见的区域」重切 ──────────────────────────────
   //
   // 有一类会话（典型的"深压缩后继续使用"）结构是：4~9 个 checkpoint，每个都遮蔽
   // 着它之前一大段历史，而**模型现在看得见的内容全在最后一个 checkpoint 附近**
-  // （实测 25515ab4：655 个可见节点全在 seq 15103..17293，前 4 个 checkpoint 遮蔽
+  // （实测数百个可见节点集中在一段连续区间，前 4 个 checkpoint 遮蔽
   // 的东西一条都不可见）。这种会话按窗口数切永远过不了硬闸门 —— 删任何一条前面的
   // checkpoint，它遮蔽的那一大片就会露出表面。
   //
-  // 换一种切法就成立，实测 25515ab4 从 17296 条切到 2262 条、窗 1，模型视图逐条
+  // 换一种切法就成立，实测从数万条切到数千条、窗 1，模型视图逐条
   // 相同、42 条 goal 完整、宿主校验六项全过：
   //
   //   1. 切点 = 第一个可见节点所在 turn 的 turn/start
@@ -1409,7 +1408,7 @@ export function keepLastWindows(events, keep) {
         // `summary` + `end`，同一 compactionId）。checkpoint 载体落在保留集里而
         // 它的 start/summary/end 落在切点之前时，宿主报
         // `compaction checkpoint has no matching compaction/summary`
-        // （实测 25515ab4：载体 seq 16328 保留、组在 16326..16329、切点是 15019，
+        // （实测载体、组与切点在同一条链上，
         //  但 r 的 16326/16327 因为在 anchor 之后本该也在 —— 问题在于 keep2 过滤
         //  之后又用 fallbackFinal 删 replace，把 summary 的载体关系弄丢了）。
         // 这里显式把最后一个 checkpoint 的那个 compactionId 整组加进来。
@@ -1518,13 +1517,13 @@ export function keepLastWindows(events, keep) {
           // `finalMapping` 键已经是"第一次重编后的新 seq"，而 checkpoint 的
           // `surfaceOp` 在第一次重编里已经变成 622..1152 这种**新编号**；拿它去
           // 旧映射里查，取到的是另一段区间 —— 遮蔽区间被搬到错误位置，它压着的
-          // 那 500 条历史全部露出表面（实测 9c6d39ac 对话 678 → 1178）。
+          // 那 500 条历史全部露出表面（实测对话条数近乎翻倍）。
           //
           // 正确做法：所有改造（inbox 压缩、孤儿组修复、offload 剪枝）都在**原始
           // seq 空间**里做完，最后只 `renumber` 一次。
           // ⚠️ 判据必须是「`start` 与 `end` 都在保留集里**成对**出现」，只数
           // `compaction/end` 的类型是不够的 —— 裁剪会把一组的 `summary` 与 `end`
-          // 切到保留区外面，只剩 `start`（实测 2ac54d53：原日志 8411..8414 四项齐全，
+          // 切到保留区外面，只剩 `start`（实测原日志里原本四项齐全，
           // 保留集里只剩 8411 与 8413，`end` 落在被裁段里）。这时宿走到 `turn/end`
           // 就报 `turn/end crosses an open compaction`。
           //
@@ -1537,39 +1536,38 @@ export function keepLastWindows(events, keep) {
           //
           // 只比 `start` 与 `end` 是不够的：`renumber` 有一条规则 —— `summary` 找不到
           // 载体（或载体区间失效）就把它丢掉，顺带把同组的 `end` 也判成非法。
-          // 实测 2ac54d53：保留集里有 8411:start 与 8413:user/message，但
+          // 实测保留集里两项都在，但
           // 8412:summary 与 8414:end 都落在被裁段里 —— `openIds` 与 `closedIds`
           // 都只看到部分信息，于是孤儿组识别不出来，产物里留下一个光杆 `start`，
           // 宿主走到 `turn/end` 就报 `turn/end crosses an open compaction`。
           //
-          // 三项齐全的组原样保留（25515ab4 / 9c6d39ac / 50d48342 都不受影响）。
+          // 三项齐全的组原样保留（多数会话都不受影响）。
           // 孤儿组修复是**条件触发**的，不能无条件执行。
           //
           // 之前无条件先跑一次"探针重编"来认孤儿组，等于所有会话都多跑一次
           // `renumber`；探针虽然用了深拷贝，但 `pruneOffloadTargets` 那条链路
-          // 仍会让产物里出现大量重复内容（实测 9c6d39ac 表面 678 → 1178、
+          // 仍会让产物里出现大量重复内容（实测表面节点数近乎翻倍、
           // 去重后只剩 517）。本来就完好的会话因此被弄坏。
           //
           // 现在改成两条候选：
           //   候选 A：原样（不删任何 compaction 组）—— 绝大多数会话走这条
           //   候选 B：把「三项不齐」的组整组删掉、引用它的 checkpoint 降级 append
           //
-          // 先验 A，通过就用 A；不通过才构造 B 再验。这样 9c6d39ac / 50d48342
-          // 回到原来那条通过的路径，2ac54d53 / 8f22b386 走 B。
+          // 先验 A，通过就用 A；不通过才构造 B 再验。多数会话回到原来那条通过的路径，少数走 B。
           const tryFinish = (events) => {
             const pruned = pruneOffloadTargets(events)
             const clean = renumber(pruned.events)
             if (!sameVisible(viewParts(gateEvents), viewParts(clean.events))) return null
             // ⚠️ 光验视图是不够的。有一类结构错误**不影响模型视图**，却会让宿主
             // 拒收整份日志：一个没有配对的 `compaction/start` 会让后续 `turn/end`
-            // 报 `turn/end crosses an open compaction`（实测 2ac54d53 / 8f22b386）。
+            // 报 `turn/end crosses an open compaction`（实测多份会话都撞过）。
             // 视图比对看不见它（compaction 记账行不是表面节点），所以必须在这里
             // 单独扫一遍；不通过就回落去走"删孤儿组"那条候选路径。
             // 宿主规则：`compaction/start` 打开后必须由同 id 的 `compaction/end`
             // 关掉；中途遇到 `turn/end` 就报 `turn/end crosses an open compaction`。
             // 重编会重排事件顺序，偶尔把一个**原本合法**的组的 `end` 排到
-            // `turn/end` 之后（实测 9c6d39ac 的 95ca3732、50d48342 的 ad50f32f、
-            // 8f22b386 的 ecf2f721）。
+            // `turn/end` 之后（实测一条替换落在某条事件上、又有一条落在另一条事件上、
+            // 有的会话）。
             //
             // 修法：把这些组的 `compaction/*` 记账行删掉，并把引用该 id 的
             // checkpoint 载体**改标成普通 user 消息**（删 `source.compactionId`、
@@ -1685,7 +1683,7 @@ export function keepLastWindows(events, keep) {
  * 把 `sourceEventSeqs` 规范化成宿主契约要的形状。
  *
  * 契约（`assertSourceEventReferences`）：非空数组、每一项都是非负安全整数、不重复。
- * 实测本机的日志里有 3 条由 dsh-rerun-turn 写下的记录把第一个元素写成了数组
+ * 实测日志里有几条由 dsh-rerun-turn 写下的记录把第一个元素写成了数组
  * （`[[11119,11121],11125,…]`），宿主的严格校验器会直接拒绝 —— 界面能打开是因为
  * 加载路径容错，但这样的数据在 fork / relocate / 严格 adopt 时会被拒。
  *
@@ -1783,7 +1781,7 @@ export function alignReplaceRanges(events, keep) {
         // 那就把端点重新锚到"保留下来的、它之前的表面节点"上。
         //
         // 不这么做会有两个后果：摘要降级成普通追加之后，它后面的摘要链条失去锚点，
-        // 模型反而看到更多原文（实测 +111 条）；而 compaction/summary 的
+        // 模型反而看到更多原文（实测会多出一批）；而 compaction/summary 的
         // shadowedRange 也会因为端点消失而变成非法值，宿主直接拒绝加载。
         //
         // 只对"从头开始"的区间这么做：起点晚于保留区第一条表面节点的区间，说明它
@@ -2124,8 +2122,7 @@ export function renumber(events) {
     // 插入点是**第一个表面事件之前**，不是"第一个 step/start 之后"。
     //
     // 原来锚到 `stepStart`，但 `[turn/start, step/start)` 之间允许存在不带 step 的
-    // 表面事件（实测 d3089018 的 `1712 user/message` 就在 turn/start 1710 之后、
-    // step/start 1713 之前）。系统提示词插到 stepStart 后面，就排到了它后面 ——
+    // 表面事件（实测表面事件可以落在 turn/start 与 step/start 之间）。系统提示词插到 stepStart 后面，就排到了它后面 ——
     // 产物里第一个表面节点成了 user/message，宿主的加载器直接拒收
     // （`system/message requires a protected first surface head`）。
     const surfAt = rest.findIndex(isSurfaceType)
@@ -2196,7 +2193,7 @@ export function renumber(events) {
   // 兜底成 `1` 会让「没有 turn/start 的孤儿 turn 号」与新编号撞车：前缀被裁后，
   // 残留的 tool/result 带着早已没有 turn/start 的旧 turn 号，映射到 1 就混进了
   // 第 1 轮的 step 序列，格式层报 `tool/result does not match an open turn and step`
-  // （实测 184f1813 / 6df74bd5 / 7fdb94ec）。兜底成「不在任何被编号轮次里」的号，
+  // （实测多份会话都撞过）。兜底成「不在任何被编号轮次里」的号，
   // 让这些孤儿落在没人用的区间（它们本来也不该被当成正常轮次的一部分）。
   // 孤儿轮次的编号必须**唯一且排在正常轮次之后**：全塞同一个号会破坏
   // `turn/start` 必须按 1、2、3… 依次开启的连续性（实测报
@@ -2364,7 +2361,7 @@ export function renumber(events) {
     const next = { ...event, seq: finalMapping.get(event.seq) }
     // 第二趟必须**同样走通用重编**：中间丢掉了事件（标题 / 摘要 / 投递记录），
     // 后面的 seq 整体前移，只补几个硬编码字段会让 promptSeq、originalSeq 这类
-    // 字段停在旧编号上（实测偏差 73 —— 正好是丢掉的投递记录数）。
+    // 字段停在旧编号上（偏差正好等于丢掉的投递记录数）。
     if (next.data !== undefined && next.data !== null) {
       const remapped = remapSeqFields(next.data, finalRemap, next.type)
       if (!remapped.drop) next.data = remapped.value
@@ -2381,7 +2378,7 @@ export function renumber(events) {
       //
       // `finalRemap` 是「老 seq → 新下标」，而 `renumber` 重排过事件顺序（head 搬最前、
       // 系统提示词插到第一个表面事件之前），所以它**不是单调的**：老 seq 小的，新下标
-      // 未必小。分别映射两端会让区间**反转**（实测 25515ab4 的 6745..9223 映射成
+      // 未必小。分别映射两端会让区间**反转**（实测某段区间映射成
       // 7905..1785），于是 fold 时 `startIdx > endIdx`，这条 replace 连带整片遮蔽一起
       // 降级成 append，本该不可见的 447 条事件全部露到表面上（原表面 655 → 1123）。
       //
@@ -2490,7 +2487,7 @@ export function renumber(events) {
     // `tool/result` 的 replace 被宿主**严格**限制：只能替换**一条**同为 `tool/result`
     // 的节点，且替换者与被替换者的 `message` 除 `content` 外必须完全一致
     // （`tool/result surface replacement may change only content`）。重编之后端点可能
-    // 指到了别的类型（实测 25515ab4 的 seq 1460 替换到一条 `step/start` 上），宿主
+    // 指到了别的类型（实测上一条替换落到了一条 `step/start` 上），宿主
     // 直接拒收整份日志。这种情况降级成 `append`：内容照样留着，只是不再"替换"别人。
     const before = Array.isArray(event.sourceEventSeqs) ? event.sourceEventSeqs : []
     if (before.length !== shadowed.length || before.some((value, i) => value !== shadowed[i])) refsFixed += 1
@@ -2738,8 +2735,7 @@ export function repairLateToolResults(events) {
  *
  * 删除标准是 `foldSurface` 自己算出来的 `dropped`（真正被 replace 遮蔽的那些），
  * 而不是「seq 小于某个边界」——后者会把 [shadowEnd, 第一条 turn/start) 这个空档里
- * *仍然可见* 的节点一并删掉（实测 5a2d5cc6 空档 [5467,5571) 里有 29 个可见节点，
- * 全局 11 个会话共 244 个）。那等于悄悄改掉模型读到的内容。
+ * *仍然可见* 的节点一并删掉（实测空档里有一批可见节点，全局多份会话合计两百余个）。那等于悄悄改掉模型读到的内容。
  *
  * 结构性事件（compaction 组、seeded 标记、inbox 拼接）不受遮蔽限制：它们是按顺序
  * 重放的记账，丢掉半组会让整份日志装不上，而且不占模型视图。
@@ -2781,7 +2777,7 @@ export function dropShadowedPrefix(events) {
     (event.type === 'user/message' && event.data?.source?.kind === 'goal')
   // **空档里仍然可见的节点必须留**。原来的判据只有 `seq >= liveStart`，把
   // `[shadowEnd, liveStart)` 之间那批"没被遮蔽、模型还能看见"的节点一起删掉了
-  // （实测 5a2d5cc6 空档 [5467,5571) 里 29 个可见节点，全局 11 个会话共 244 个）。
+  // （实测空档里有一批可见节点，全局多份会话合计两百余个）。
   //
   // 不能改成"逐条删被遮蔽的"：那样会把 turn/step 括号与 tool 生命周期的半边删掉，
   // 格式层立刻报 `does not match an open turn and step` / `tool/call has no advertised
@@ -2801,7 +2797,7 @@ export function dropShadowedPrefix(events) {
   // `llm/retry` / `llm/retry-started` 必须能找到一个**在它之前**的
   // `request/header`，宿主逐条校验 `llm/retry provider does not match the open
   // request/header`。前缀裁剪把那条 header 切掉之后，剩下的 retry 就全部悬空
-  // （实测 25515ab4 有 26 条 retry 跑在第一个 header 之前，整份被拒）。
+  // （实测有一批 retry 跑在第一个 header 之前，整份被拒）。
   // 所以：候选里第一条 retry 之前若没有 header，就把被丢掉的那条 header 补回来。
   //
   // 判据是**候选保留集里**第一条「retry 出现在它之前」的位置：只要有一条 retry
@@ -2827,7 +2823,7 @@ export function dropShadowedPrefix(events) {
     (event) => event.seq >= keptFrom || frame.has(event.seq) || structural(event),
   )
   // **遮蔽闭包**：保留下来的事件里，有些原本依赖一条已被删掉的 `replace` 才不可见
-  // （例如 9c6d39ac 的 checkpoint 3469 遮蔽 694 等 399 条，3469 被前缀裁掉之后那批
+  // （例如 某条 checkpoint 遮蔽了一批事件，它被前缀裁掉之后那批
   // 又露出来，表面从 679 涨到 1078）。删一条 replace 就必须连带删掉它遮蔽的事件，
   // 否则模型会看到原本看不到的内容 —— 这正是硬闸门要拦的。
   //
@@ -2849,7 +2845,7 @@ export function dropShadowedPrefix(events) {
     }
     // 目标事件（goal/change 与 goal 轮次消息）不能删：`/goal` 的投影从整份日志折叠。
     // 但它们原本被 checkpoint 遮蔽、模型看不到；强行保留会让它们**露出表面**，
-    // 视图就变了（实测 9c6d39ac 的 goal 消息 694 因此从「被遮蔽」变成「可见」，
+    // 视图就变了（实测某条 goal 消息因此从「被遮蔽」变成「可见」，
     // 表面 679 → 1078）。所以对这些事件反过来做：**把遮蔽它的那条 replace 补回来**，
     // 让它继续处于被遮蔽状态 —— 投影读得到，模型视图不变。
     const isGoalEvent = (event) =>
@@ -2898,10 +2894,9 @@ export function dropShadowedPrefix(events) {
   }
   // compaction 组的记账字段（`shadowedRange` / `shadowedSeqs`）是**按 carrier** 现算的：
   // `renumber` 先从 `source.kind === 'compact-checkpoint'` 的记录建 carrier 表，再拿
-  // carrier 的 `surfaceOp` 去重算 summary 的区间。前缀一削，carrier（例如 seq 11204，
-  // 一条被后一个 checkpoint 遮蔽的 `user/message`）常常跟着消失；summary 找不到 carrier
+  // carrier 的 `surfaceOp` 去重算 summary 的区间。前缀一削，carrier（一条被后一个 checkpoint 遮蔽的 `user/message`）常常跟着消失；summary 找不到 carrier
   // 就被 `renumber` 丢掉，只剩 `compaction/start` + `compaction/end`，宿主立刻报
-  // `successful compaction/end requires one summary`（实测 72e19985 连撞两次）。
+  // `successful compaction/end requires one summary`（实测连撞两次）。
   //
   // 所以判据是「这一组的 carrier 还在不在」：carrier 没留下，整组连 summary 一起丢掉；
   // carrier 留下了，整组都留（保证 start + summary + end 三项齐全）。
@@ -2963,7 +2958,7 @@ export function dropShadowedPrefix(events) {
   // **孤儿**：前缀被裁时开括号落在被丢弃的那一段，闭括号（或 tool/result 这类
   // 带 turn/step 的消息）却因为仍在表面上被留了下来。宿主的格式层拿孤儿事件
   // 去比对「当前开着的 turn/step」，必报 `tool/result does not match an open turn
-  // and step`（实测 184f1813 / 6df74bd5 / 7fdb94ec / d3089018）。
+  // and step`（实测多份会话都撞过）。
   //
   // 修法是把**开括号**补回保留集，而不是丢正文：这些轮次本来就有一半在尾巴里，
   // 补上 turn/start + step/start 之后整轮自洽。
@@ -3071,7 +3066,7 @@ export async function stageTrim(logFile, keep, options = {}) {
   // 走了「可见区域重切」兜底的会话：兜底产物**本身就是最终形态**，它的 checkpoint
   // 区间、system 链尾、goal 遮蔽、inbox 拼接都是按目标结构算好的。再跑
   // `dropShadowedPrefix` / `stripOldStreams` / compaction 清扫这些后处理，会把
-  // 精心对齐的结构重新拆掉 —— 实测 5 个会话全被后处理弄成
+  // 精心对齐的结构重新拆掉 —— 实测多份会话全被后处理弄成
   // `step/end does not match an open turn and step` 或
   // `compaction checkpoint has no matching compaction/summary`。
   // 所以这条路径直接进入校验/写盘。
@@ -3118,7 +3113,7 @@ export async function stageTrim(logFile, keep, options = {}) {
   // offload 自己那一刻的节点栈筛一遍，全失效的整条丢掉。
   //
   // 必须**迭代到稳定**：丢掉整条 offload 会让后面的 seq 全部前移，那些 target
-  // 又指到了别的东西上（实测 25515ab4 第二轮就撞 `target seq 2535`）。每轮重编
+  // 又指到了别的东西上（实测第二轮又撞上悬空 target）。每轮重编
   // 之后重筛，直到只剩"删 target 项"（事件数不变、seq 不变）为止。
   for (let round = 0; round < 6; round += 1) {
     const pruned = pruneOffloadTargets(renamed.events)
@@ -3133,7 +3128,7 @@ export async function stageTrim(logFile, keep, options = {}) {
   // `llm/retry` / `llm/retry-started` 必须能找到一个**在它之前**、provider 相同的
   // `request/header`（宿主逐条校验 `llm/retry provider does not match the open
   // request/header`）。前缀与窗口一起裁之后，某些 retry 前面那条 header 被删掉，
-  // 产物一开头就是一批悬空的 retry（实测 25515ab4 剩 22 条）。
+  // 产物一开头就是一批悬空的 retry（实测剩下一批）。
   //
   // 收尾办法：扫一遍产物，维护"当前开着的 header provider"；provider 对不上的
   // retry 去**原日志**里按 `retryId` 找回它，再取原日志里它之前最近的那条 header，
@@ -3203,7 +3198,7 @@ export async function stageTrim(logFile, keep, options = {}) {
 
   // compaction 必须**整组齐全**（`start` + `summary` + `end`，同一个 compactionId）。
   // 只留下一个孤立的 `compaction/start`，宿主在后面遇到 `turn/end` 时报
-  // `turn/end crosses an open compaction`（实测 25515ab4 / 50d48342 / a982e317
+  // `turn/end crosses an open compaction`（实测多份会话都撞过，
   // 各剩 4 个孤立 start）。这些是纯记账行，不占模型视图，缺项就整组丢掉。
   for (let round = 0; round < 6; round += 1) {
     const kept = new Set(renamed.events.map((e) => e.seq))
