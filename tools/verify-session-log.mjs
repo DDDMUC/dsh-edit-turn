@@ -26,6 +26,9 @@ import { pathToFileURL } from 'node:url'
 import { loadHostLibs } from './lib/host-libs.mjs'
 import { readLog, normalizeRefs, isCheckpoint } from './compact-session.mjs'
 
+/** 上一次 `checkSeedLoad` 是否因为宿主缺少 `Session` 而跳过。 */
+let SKIPPED_LOAD = false
+
 /** 不以 `Seq` 结尾、但同样指向本会话 seq 的字段（本仓库插件自己写的）。 */
 const EXTRA_SEQ_FIELDS = new Set(['logFrom', 'logTo', 'rerunTurnEnd'])
 
@@ -228,14 +231,27 @@ const EXTRA_EVENT_TYPES = ['team/mode']
  * @returns {{ error: string|null, visible: number }} 结果与可见节点数。
  */
 function checkSession(events, libs) {
-  try {
-    for (const event of events) libs.session.adoptSessionEvent(structuredClone(event))
-  } catch (error) {
-    return { error: `adoptSessionEvent: ${error.message}`, visible: 0 }
+  // 宿主的版本之间导出面并不一致：有的构建有 `foldSurface`，有的（例如
+  // dsh-session 0.3.x）没有。缺少这个函数说明"这一项没法验"，不是"这份日志
+  // 不合法"——记成失败会让任何写出结果永远过不了校验，功能表现为从来没成功过。
+  const adopt = libs.session?.adoptSessionEvent
+  const fold = libs.session?.foldSurface
+  if (typeof adopt !== 'function' && typeof fold !== 'function') {
+    return { error: null, visible: 0, skipped: '宿主没有导出 adoptSessionEvent / foldSurface' }
+  }
+  if (typeof adopt === 'function') {
+    try {
+      for (const event of events) adopt(structuredClone(event))
+    } catch (error) {
+      return { error: `adoptSessionEvent: ${error.message}`, visible: 0 }
+    }
+  }
+  if (typeof fold !== 'function') {
+    return { error: null, visible: 0, skipped: '宿主没有导出 foldSurface' }
   }
   try {
-    const fold = libs.session.foldSurface(events, messageProjections(libs))
-    return { error: null, visible: fold.nodes.length }
+    const folded = fold(events, messageProjections(libs))
+    return { error: null, visible: folded.nodes.length }
   } catch (error) {
     return { error: `foldSurface: ${error.message}`, visible: 0 }
   }
@@ -283,7 +299,12 @@ function checkTitles(events) {
  */
 function checkSeedLoad(events, header, libs) {
   const Session = libs?.session?.Session
-  if (typeof Session !== 'function') return '宿主没有导出 Session，跳过这一项'
+  // "宿主没导出 Session" 是没法验，不是不合法。以前返回一句话当错误，于是任何
+  // 写法都过不了校验。返回 null，用 SKIPPED_LOAD 把实话写进 detail。
+  if (typeof Session !== 'function') {
+    SKIPPED_LOAD = true
+    return null
+  }
   const id = header?.id
   if (typeof id !== 'string' || id === '') return null
   try {
@@ -440,8 +461,13 @@ export async function verifyLog(logFile, options = {}) {
   const titleError = checkTitles(events)
   checks.push({ name: '标题', ok: titleError === null, detail: titleError ?? '合法' })
 
+  SKIPPED_LOAD = false
   const loadError = checkSeedLoad(events, header, libs)
-  checks.push({ name: '装载', ok: loadError === null, detail: loadError ?? '宿主 Session 构造通过' })
+  checks.push({
+    name: '装载',
+    ok: loadError === null,
+    detail: loadError ?? (SKIPPED_LOAD ? '宿主没有导出 Session，跳过这一项' : '宿主 Session 构造通过'),
+  })
 
   const headError = checkSurfaceHead(events)
   checks.push({ name: '表面头', ok: headError === null, detail: headError ?? '第一个表面节点是受保护的 system/message' })

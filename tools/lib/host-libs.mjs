@@ -27,6 +27,8 @@ export const HOST_PACKAGES = [
   '@deepseek-ai/dsh-session-format-v3-to-v4',
   '@deepseek-ai/dsh-session-format-catalog',
   '@deepseek-ai/dsh-util-values',
+  '@deepseek-ai/dsh-util-time',
+  '@js-temporal/polyfill',
   '@deepseek-ai/dsh-brand',
   '@deepseek-ai/dsh-scope',
   '@deepseek-ai/dsh-llm',
@@ -102,20 +104,58 @@ export async function ensureHostLibs(options = {}) {
   }
 
   const { buffer, files, base } = readAsar(asar)
+
+  // 从种子清单出发，顺着每个包的 dependencies / peerDependencies 求闭包再提取。
+  //
+  // 为什么要这样：清单是手工列的，宿主每改一次依赖树就会漏掉一个包，漏掉的那次
+  // 提取会在加载校验器时炸在 "Cannot find package X" 上 —— 而那条错误出现在
+  // 「验完才写」的那一步，于是功能永远跑不成功，看起来像"阈值没到"。
+  // 求闭包之后，清单只需要列种子，不再需要人工跟着宿主更新。
+  const extracted = new Set()
+  const queue = HOST_PACKAGES.map((name) => ({ name, required: true }))
   const missing = []
-  for (const pkg of HOST_PACKAGES) {
+  while (queue.length > 0) {
+    const item = queue.shift()
+    const pkg = typeof item === 'string' ? item : item.name
+    const required = typeof item === 'string' ? true : item.required !== false
+    if (extracted.has(pkg)) continue
+    extracted.add(pkg)
     const prefix = `/dsh/node_modules/${pkg}/`
     const entries = [...files.entries()].filter(([name]) => name.startsWith(prefix))
     if (entries.length === 0) {
-      missing.push(pkg)
+      if (required) missing.push(pkg)
       continue
     }
+    let manifest = null
     for (const [name, meta] of entries) {
       const relative = name.slice(prefix.length)
       if (relative === '' || relative.endsWith('/')) continue
+      const bytes = buffer.subarray(base + meta.offset, base + meta.offset + meta.size)
       const target = path.join(cache, 'node_modules', pkg, relative)
       fs.mkdirSync(path.dirname(target), { recursive: true })
-      fs.writeFileSync(target, buffer.subarray(base + meta.offset, base + meta.offset + meta.size))
+      fs.writeFileSync(target, bytes)
+      if (relative === 'package.json') {
+        try {
+          manifest = JSON.parse(bytes.toString('utf8'))
+        } catch {
+          manifest = null
+        }
+      }
+    }
+    if (manifest === null) continue
+    // `dependencies` / `peerDependencies` 缺了就是真缺（加载一定会炸）；
+    // `optionalDependencies` 里大半是别的平台的原生二进制（linux / win32 / 各种 arch），
+    // 这台机器的 asar 里本来就没有，缺了不算问题 —— 一视同仁地报错会把整次提取废掉。
+    for (const [field, required] of [
+      ['dependencies', true],
+      ['peerDependencies', true],
+      ['optionalDependencies', false],
+    ]) {
+      const deps = manifest[field]
+      if (deps === null || typeof deps !== 'object') continue
+      for (const name of Object.keys(deps)) {
+        if (!extracted.has(name)) queue.push({ name, required })
+      }
     }
   }
   if (missing.length > 0) throw new Error(`asar 里缺少这些包：${missing.join(', ')}`)

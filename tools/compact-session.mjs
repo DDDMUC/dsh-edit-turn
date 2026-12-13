@@ -2127,19 +2127,39 @@ export function renumber(events) {
     // （`system/message requires a protected first surface head`）。
     const surfAt = rest.findIndex(isSurfaceType)
     if (surfAt >= 0) {
-      // sys 必须落在已开启的 turn + step 里，所以把紧邻的 step/start 提到它前面。
+      // sys 要落在一个**完整的** step 里，所以把它的 step/start 和紧随其后的
+      // step/end 一起取出来，插成 `step/start + sys + step/end`。
+      //
+      // 这里不能要求 step/start 已经排在第一个表面事件之后：重建（rebuildSurface）
+      // 产物的顺序本来就是 turn/start + step/start + 表面事件，那个条件永远不成立，
+      // 于是 step/start 留在原地、sys 被插到 step/end 之后，格式层报
+      // `system/message does not match an open turn and step`。只取 start 不取 end
+      // 又会报 `step/end does not match an open turn and step`。
       const moved = []
       const remaining = []
-      rest.forEach((event, index) => {
-        if (index >= surfAt && event.type === 'step/start' && moved.length === 0 && stepStart !== undefined && event.seq === stepStart.seq) {
+      const stepEnd = stepStart === undefined
+        ? undefined
+        : rest.find((e) => e.type === 'step/end' && e.seq > stepStart.seq)
+      for (const event of rest) {
+        if (stepStart !== undefined && event.type === 'step/start' && event.seq === stepStart.seq) {
           moved.push(event)
-          return
+          continue
+        }
+        if (stepEnd !== undefined && event.type === 'step/end' && event.seq === stepEnd.seq) {
+          continue
         }
         remaining.push(event)
-      })
+      }
       const at = remaining.findIndex(isSurfaceType)
       const insertAt = at < 0 ? remaining.length : at
-      ordered = [...head, ...remaining.slice(0, insertAt), ...moved, sys, ...remaining.slice(insertAt)]
+      ordered = [
+        ...head,
+        ...remaining.slice(0, insertAt),
+        ...moved,
+        sys,
+        ...(stepEnd === undefined ? [] : [stepEnd]),
+        ...remaining.slice(insertAt),
+      ]
     } else {
       const anchor = stepStart ?? turnStart
       if (anchor === undefined) {
