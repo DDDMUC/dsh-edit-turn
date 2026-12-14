@@ -2,6 +2,14 @@
 
 ## 中文
 
+**0.6.8** —— 补上 0.3.0 的 peer 范围。
+
+`peerDependencies` 里写的是 `@deepseek-ai/dsh-session@^0.2.0-rc.1 || ^0.2.1-rc.2`。
+`^` 在 0.x 上等于 `<0.3.0`，于是 **0.3.0-rc.1 的宿主里装这个插件，peer 解析直接失败**
+（npm 会要 `--legacy-peer-deps` 才装得下去）。`dsh-settings` 同理。
+
+两个范围都补上 `|| ^0.3.0-rc.1`。功能本身 0.6.7 已经能用，这条是让安装不生事。
+
 **0.6.7** —— 适配 DSH 0.3.0-rc.1（issue #4）。
 
 - **根因**：0.3.0-rc.1 把 `Session` 类和 `appendPluginRecord` 一起从
