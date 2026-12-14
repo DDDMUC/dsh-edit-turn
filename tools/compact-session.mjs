@@ -2093,8 +2093,34 @@ export function renumber(events) {
     // 「已失效」、整条删掉 —— 卸载记账连同它的 target 集体消失。它必须留在原位。
     'image/offload',
   ])
-  const head = events.filter((e) => !RELATIONSHIP_TYPES.has(e.type))
-  const body = events.filter((e) => RELATIONSHIP_TYPES.has(e.type))
+  // 带「指向别的 seq」的字段的事件不能搬去 head。
+  //
+  // head 会被整体挪到日志最前，而这些记录引用的是 body 里的节点（例如
+  // `plugin:timeline/request` 的 `contextSeq` 指向那一轮的 `step/start`）。
+  // 搬走之后引用者排到了被引用者前面，宿主直接报
+  // `contextSeq = N 不比它更早`。原日志里它们本来都在后面，按原位留在 body
+  // 就保持了先后关系；格式层不管这些类型，留在 body 任何位置都合法。
+  const hasSeqRefs = (event) => {
+    const walk = (value, key) => {
+      if (value === null || value === undefined) return false
+      if (Array.isArray(value)) return value.some((item) => walk(item, key))
+      if (typeof value !== 'object') {
+        if (!Number.isSafeInteger(value)) return false
+        return /Seqs$/.test(key ?? '') || SEQ_FIELD_NAMES.has(key) || /Seq$/.test(key ?? '')
+      }
+      return Object.entries(value).some(([name, item]) => {
+        if (name === 'throughSeq') return false
+        if (/Range$/.test(name) && item !== null && typeof item === 'object' && Number.isSafeInteger(item.start)) return true
+        if ((event.type === PATCH_EVENT_TYPE || event.type === 'image/offload') && name === 'targets') {
+          return Array.isArray(item) && item.some((target) => Number.isSafeInteger(target?.seq))
+        }
+        return walk(item, name)
+      })
+    }
+    return walk(event?.data, '')
+  }
+  const head = events.filter((e) => !RELATIONSHIP_TYPES.has(e.type) && !hasSeqRefs(e))
+  const body = events.filter((e) => RELATIONSHIP_TYPES.has(e.type) || hasSeqRefs(e))
 
   const sysIndex = body.findIndex(
     (e) => (e.type === 'system/message' || e.type === 'developer/message') && textLengthOf(e) > 0,
@@ -3090,6 +3116,13 @@ export async function stageTrim(logFile, keep, options = {}) {
   // `step/end does not match an open turn and step` 或
   // `compaction checkpoint has no matching compaction/summary`。
   // 所以这条路径直接进入校验/写盘。
+  if (trimmed.fallback === true && options.allowFallback !== true) {
+    // 这份日志按「窗口数」切会改变模型视图 —— 硬闸门就是为此设的。兜底的
+    // 「按可见区重切」实测在这类会话上走不通：产物里 checkpoint 与它的
+    // compaction 组会互相打架（删组则载体悬空、留组则跨轮），最后要么被宿主拒收、
+    // 要么表面节点数变化。跳过是唯一安全的选择，等专门的修复再做。
+    throw new Error('不需要裁：按窗口切会改变模型视图，兜底重切暂不可用')
+  }
   if (trimmed.fallback === true) {
     assertNoGoalEventsDropped(original.events, trimmed.events)
     const renamedFallback = { events: trimmed.events, refsFixed: 0, titlesDropped: 0, compactionDropped: 0 }

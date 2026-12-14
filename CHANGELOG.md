@@ -2,6 +2,36 @@
 
 ## 中文
 
+**0.6.9** —— 记录 0.3.0-rc.2 的验证结果（由 @iamcuteclaw 的 PR #5 触发）。
+
+有人在 PR #5 里提出把 `peerDependencies` 的范围再补上 `^0.3.0-rc.2`，理由是「rc.2 不被 manifest 命名」。查下来那个前提**不成立**：
+
+`^0.3.0-rc.1` 在 semver 里是 `>=0.3.0-rc.1 <0.4.0`，而且因为范围本身带 prerelease，它接受**同一个 0.3.0 tuple 下的所有 prerelease**。实测：
+
+```
+满足   0.3.0-rc.2  vs ^0.3.0-rc.1
+满足   0.3.0-rc.3  vs ^0.3.0-rc.1
+满足   0.3.0       vs ^0.3.0-rc.1
+不满足 0.4.0       vs ^0.3.0-rc.1
+```
+
+并且在 `dsh-session@0.3.0-rc.2` + `dsh-settings@0.3.0-rc.2` 的环境里实装：
+
+```
+npm install dsh-edit-turn@0.6.8     # 不加任何 flag
+added 5 packages, and audited 43 packages in 2s
+```
+
+零 peer 报错。所以**范围不动**（多写一段冗余的 alternation 只会让后来的人困惑）。
+
+但那份 PR 里的审计是**有价值的**，顺手核实了三条并记在这里：
+
+- `evaluatePluginCompatibility` 在 `engines.dsh` 存在时**直接忽略 `peerDependencies`**（`unmetRequirements` 里先看 `engines.dsh`，只有它缺席才看 peer）。所以本插件运行时能不能加载，只看 `engines.dsh: >=0.1.6-alpha.2`，与 peer 范围无关；peer 只影响 `npm install` 的解析。
+- `dsh.compatibility.dshReleases` **没有任何 DSH 包读取** —— 本仓库里它是给人看的元数据。
+- 0.3.0-rc.2 与本插件用到的每个 API 之间没有破坏性差异，`appendPluginRecord` 仍在 `@deepseek-ai/dsh-session-store`。
+
+`compatibility.dshReleases` 补一条 `0.3.0-rc.2: compatible`，只是让版本表读起来完整。
+
 **0.6.8** —— 补上 0.3.0 的 peer 范围。
 
 `peerDependencies` 里写的是 `@deepseek-ai/dsh-session@^0.2.0-rc.1 || ^0.2.1-rc.2`。
