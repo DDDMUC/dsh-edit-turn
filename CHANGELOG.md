@@ -2,6 +2,32 @@
 
 ## 中文
 
+**0.6.7** —— 适配 DSH 0.3.0-rc.1（issue #4）。
+
+- **根因**：0.3.0-rc.1 把 `Session` 类和 `appendPluginRecord` 一起从
+  `@deepseek-ai/dsh-session` 搬到了 `@deepseek-ai/dsh-session-store`。
+  `dsh-session` 现在只剩格式层的小工具（27 个导出：`adoptSessionEvent` /
+  `deriveEventMessage` / `validateSurfaceMetadata` / `decodeSeqRanges` …），
+  **没有 `appendPluginRecord`、没有 `Session`、没有 `foldSurface`**。
+  插件拿不到写入器，于是回复编辑**静默退回 replay 路径** —— 功能还在，但每次改
+  回复都要遮蔽整段再重放后续轮次，重且留痕。
+- **改法**：分两步解析写入器。先从老位置（`dsh-session` 的静态导出）取，
+  取不到再**动态** import 新包。
+  **为什么必须动态**：`@deepseek-ai/dsh-session-store` 最早只到 `0.2.3-alpha.4`
+  （2026-12 才建出来），而本插件声明支持到 `0.1.6-alpha.2`。在顶层静态 import
+  那个包，老宿主的模块会直接加载失败、整个插件连带别的功能一起挂掉。
+- 投影注册与「能不能写插件记录」拆成两件事：投影只依赖 `sessions` 服务，先注册；
+  写入器拿到后异步把 patch 路径打开。**两者缺一不可**：没有投影，写进去的 patch
+  记录没人折叠，界面不会变 —— 所以异步补齐也在「投影已注册」的前提下才做。
+- `/state` 的 `capabilities.pluginRecords` 现在报告真实解析结果，而不是老包上是否
+  有这个函数。
+- `compatibility.dshReleases` 增加 `0.3.0-rc.1`。
+
+**验证的边界**：286 个既有用例全绿（老路径没有改坏）。新路径**没有**在真实的
+0.3.0 宿主上端到端跑过 —— 只在隔离环境里确认了「0.3.0 的 `dsh-session` 没有
+`appendPluginRecord`、`dsh-session-store` 有」，并用同构的解析器跑通「同步拿不到 →
+异步补上」。
+
 **0.6.6** —— 注释里的本机实测痕迹清理。
 
 压缩内核的注释里有 42 处「实测」，其中夹着具体会话的 UUID 前 8 位、事件条数、

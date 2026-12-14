@@ -264,7 +264,7 @@ ln -s /path/to/dsh-install/node_modules ./node_modules
 
 也试过：注册官方 `conversation.chat.reasoning.body`（assistant-step 的子槽，`kind: single`、`scope: session`，宿主默认实现 `priority: 100`，并转交工厂槽 `conversation.chat.reasoning.content` 画 markdown），用它原生渲染改写后的思维链。
 
-实测（真页面，2026-10-22）：**注册成功但拿不到槽位**——
+实测（真页面）：**注册成功但拿不到槽位**——
 
 - 注入回调确实执行（在 `document.documentElement.dataset` 上留了标记，读到 `1`）
 - 组件从不渲染：`[data-dshet-reason-body]` 计数恒为 0
