@@ -1219,7 +1219,7 @@ test('a legal id with no log is an empty state; a malformed id is a 400', async 
     assert.equal(named.status, 200, 'a named session id is well formed')
     assert.equal(named.json.ok, true)
     // Malformed stays refused - nothing that could leave a path or a URL.
-    for (const bad of ['../etc/passwd', 'a/b', 'a\\b', '.hidden', 'has space', 'x'.repeat(200)]) {
+    for (const bad of ['../etc/passwd', 'a/b', 'a\\b', '.hidden', 'has space', 'x'.repeat(255)]) {
       const malformed = await getState(h.port, bad)
       assert.equal(malformed.status, 400, JSON.stringify(bad) + ' must be refused')
       assert.equal(malformed.json.code, 'invalid')

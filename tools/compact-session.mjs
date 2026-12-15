@@ -2062,7 +2062,85 @@ function remapSeqFields(value, remap, eventType) {
   return { value: out, drop: false }
 }
 
-export function renumber(events) {
+/**
+ * 只重编号、只修引用，不动顺序。
+ *
+ * @param {object[]} events - 已选好的事件（保持原顺序）。
+ * @returns {{ events: object[], mapping: Map<number, number>, refsFixed: number }}
+ */
+function renumberInPlace(events) {
+  const mapping = new Map()
+  events.forEach((event, index) => mapping.set(event.seq, index))
+  const remap = (seq) => (mapping.has(seq) ? mapping.get(seq) : null)
+  const turnMap = new Map()
+  let nextTurn = 1
+  for (const event of events) {
+    if (event.type !== 'turn/start') continue
+    const old = event.data?.turn
+    if (Number.isSafeInteger(old) && !turnMap.has(old)) turnMap.set(old, nextTurn++)
+  }
+  const orphanMap = new Map()
+  let nextOrphan = nextTurn
+  const mapTurn = (turn) => {
+    if (turnMap.has(turn)) return turnMap.get(turn)
+    if (!orphanMap.has(turn)) orphanMap.set(turn, nextOrphan++)
+    return orphanMap.get(turn)
+  }
+  const stepMap = new Map()
+  for (const event of events) {
+    const turn = event.data?.turn
+    const step = event.data?.step
+    if (!Number.isSafeInteger(turn) || !Number.isSafeInteger(step)) continue
+    const next = mapTurn(turn)
+    let perTurn = stepMap.get(next)
+    if (perTurn === undefined) { perTurn = new Map(); stepMap.set(next, perTurn) }
+    if (!perTurn.has(step)) perTurn.set(step, perTurn.size + 1)
+  }
+  const out = []
+  for (const event of events) {
+    const next = { ...event, seq: mapping.get(event.seq) }
+    if (event.data !== undefined && event.data !== null) {
+      const data = { ...event.data }
+      if (Number.isSafeInteger(data.turn)) data.turn = mapTurn(data.turn)
+      if (Number.isSafeInteger(data.step)) {
+        const perTurn = stepMap.get(mapTurn(event.data.turn))
+        if (perTurn !== undefined && perTurn.has(event.data.step)) data.step = perTurn.get(event.data.step)
+      }
+      const remapped = remapSeqFields(data, remap, event.type)
+      if (remapped.drop) {
+        if (SURFACE_TYPES.has(event.type)) {
+          next.data = { ...remapped.value }
+          delete next.data.sourceEventSeqs
+        } else {
+          continue
+        }
+      } else {
+        next.data = remapped.value
+      }
+    }
+    if (event.surfaceOp !== undefined && event.surfaceOp !== null && typeof event.surfaceOp === 'object') {
+      const startSeq = remap(Number(event.surfaceOp.startSeq))
+      const endSeq = remap(Number(event.surfaceOp.endSeq))
+      next.surfaceOp = startSeq !== null && endSeq !== null
+        ? { ...event.surfaceOp, startSeq, endSeq }
+        : 'append'
+    }
+    // sourceEventSeqs 在事件**顶层**，不在 data 里 —— 不重编的话它会继续指着旧号，
+    // 宿主校验时报「sourceEventSeqs must reference earlier events」。
+    if (Array.isArray(event.sourceEventSeqs)) {
+      const moved = event.sourceEventSeqs
+        .map((seq) => (Number.isSafeInteger(seq) ? remap(seq) : null))
+        .filter((seq) => seq !== null)
+      if (moved.length === 0) delete next.sourceEventSeqs
+      else next.sourceEventSeqs = moved
+    }
+    out.push(next)
+  }
+  return { events: out, mapping, refsFixed: 0 }
+}
+
+export function renumber(events, options = {}) {
+  if (options.keepOrder === true) return renumberInPlace(events);
   // ── 0) 系统提示词搬到最前，并改成 append ─────────────────────────────────
   //
   // 宿主规定表面 node 0 是系统提示词。日志里它可能是一条"替换 node 0"的
