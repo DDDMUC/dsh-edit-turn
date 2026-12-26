@@ -96,6 +96,30 @@ test('提交：原文件改名成备份，暂存文件上位', async () => {
   assert.equal(backup.events.length, summary.before.events)
 })
 
+for (const move of ['append', 'replace', 'during-backup']) {
+  test(`commit refuses a stale source: ${move}`, async (t) => {
+    const { dir, file } = writeLog(windowedLog())
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+    const staged = await stageTrim(file, 3)
+    const newer = fs.readFileSync(file)
+    const extra = zlib.zstdCompressSync(Buffer.from(JSON.stringify({ type: 'session/title', seq: windowedLog().length, data: { title: 'new' } }) + '\n'))
+    if (move === 'replace') {
+      // Same size and mtime do not prove that this is the source we staged.
+      fs.writeFileSync(file + '.new', newer)
+      fs.renameSync(file + '.new', file)
+    } else if (move === 'during-backup') {
+      const copy = fs.promises.copyFile
+      t.mock.method(fs.promises, 'copyFile', async (...args) => {
+        await copy(...args)
+        fs.appendFileSync(file, extra)
+      })
+    } else fs.appendFileSync(file, extra)
+    await assert.rejects(commitTrim(staged, file), /日志已变化/)
+    assert.deepEqual(fs.readFileSync(file), move === 'replace' ? newer : Buffer.concat([newer, extra]))
+    assert.equal(fs.existsSync(staged.staging), false)
+  })
+}
+
 test('落盘：跳过校验时照常写入（--no-verify）', async () => {
   const { file } = writeLog(windowedLog())
   const before = readLog(file).events.length

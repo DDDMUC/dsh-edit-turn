@@ -438,9 +438,16 @@ async function loadBundle(shared = null) {
     },
   }
   globalThis.HTMLElement = StubElement
+  let chatObserver
   globalThis.MutationObserver = class {
-    observe() {}
-    disconnect() {}
+    constructor(callback) { this.callback = callback }
+    observe(target, options) {
+      if (target === document.body && options.childList && options.subtree) {
+        this.options = options
+        chatObserver = this
+      }
+    }
+    disconnect() { if (chatObserver === this) chatObserver = undefined }
   }
   globalThis.requestAnimationFrame = (fn) => fn()
 
@@ -563,6 +570,8 @@ async function loadBundle(shared = null) {
     controller: props.controller,
     t,
     document,
+    mutate: (...records) => chatObserver.callback(records.filter(({ type, attributeName }) =>
+      type !== 'attributes' || (chatObserver.options.attributes && chatObserver.options.attributeFilter.includes(attributeName)))),
     clipboard,
     cleanups,
     rows,
@@ -707,6 +716,78 @@ test('the edit action is injected onto the user row', async () => {
   assert.equal(actions[0].parentElement.className, 'dshet-action-host')
   assert.equal(actions[0].parentElement.parentElement.className, 'message_actions')
   assert.equal(harness.document.body.children.length, 1)
+})
+
+test('the edit observer ignores unrelated and injected mutations, including on a blank page', async (t) => {
+  const { harness, row, controller } = await readyController()
+  const { document, mutate } = harness
+  const scans = t.mock.method(document, 'querySelectorAll')
+  const lookup = t.mock.method(document, 'querySelector')
+  const sidebar = document.createElement('aside')
+  document.body.appendChild(sidebar)
+  sidebar.appendChild(document.createElement('button'))
+  const noise = { target: document.body, addedNodes: [sidebar], removedNodes: [] }
+  const host = row.querySelector('.dshet-action-host')
+  const revision = document.createElement('div')
+  revision.className = 'dshet-revision'
+  row.appendChild(revision)
+  mutate(noise, { target: sidebar, addedNodes: [{ nodeType: 3 }], removedNodes: [] })
+  mutate({ target: host.parentElement, addedNodes: [host], removedNodes: [] },
+    { target: row, addedNodes: [revision], removedNodes: [] },
+    { target: revision, addedNodes: [document.createElement('p')], removedNodes: [] })
+  assert.equal(scans.mock.callCount() + lookup.mock.callCount(), 0)
+  row.remove()
+  mutate({ target: document.body, addedNodes: [], removedNodes: [row] })
+  assert.equal(controller.rowCount, 0)
+  const before = scans.mock.callCount() + lookup.mock.callCount()
+  mutate(noise)
+  assert.equal(scans.mock.callCount() + lookup.mock.callCount(), before)
+  const wrapper = document.createElement('section')
+  const replacement = mountRow(document)
+  wrapper.appendChild(replacement)
+  document.body.appendChild(wrapper)
+  mutate(noise, { target: document.body, addedNodes: [wrapper], removedNodes: [] })
+  assert.equal(byClass(replacement, 'dshet-action').length, 1, 'first flow after an empty view')
+  const next = mountRow(document)
+  wrapper.remove()
+  mutate({ target: document.body, addedNodes: [next], removedNodes: [wrapper] })
+  assert.equal(byClass(next, 'dshet-action').length, 1, 'same-size flow replacement')
+})
+
+test('the edit observer repairs a lost bar immediately and drops stale scheduled passes', async (t) => {
+  const { harness, row } = await readyController()
+  const { document, mutate } = harness
+  const frames = []
+  t.mock.method(globalThis, 'requestAnimationFrame', (fn) => frames.push(fn))
+  const content = { target: row, addedNodes: [document.createElement('p')], removedNodes: [] }
+  mutate(content)
+  mutate(content)
+  assert.equal(frames.length, 1, 'coalesces row changes')
+  const old = row.querySelector('[class*="_actions"]')
+  old.remove()
+  const bar = document.createElement('div')
+  bar.className = 'message_actions'
+  row.appendChild(bar)
+  mutate(content, { target: row, addedNodes: [bar], removedNodes: [old] })
+  assert.equal(byClass(bar, 'dshet-action').length, 1, 'later records can request urgent repair')
+  const scans = t.mock.method(document, 'querySelectorAll')
+  frames.shift()()
+  assert.equal(scans.mock.callCount(), 0, 'repair superseded the pending pass')
+  mutate(content)
+  harness.fresh()
+  frames.shift()()
+  assert.equal(scans.mock.callCount(), 0, 'old conversation cannot run after cleanup')
+})
+
+test('the edit observer catches a recycled flow key without child changes', async () => {
+  const { harness, row } = await readyController()
+  row.remove()
+  const recycled = mountRow(harness.document, 'not-loaded')
+  harness.mutate({ target: harness.document.body, addedNodes: [recycled], removedNodes: [row] })
+  assert.equal(byClass(recycled, 'dshet-action').length, 0)
+  recycled.setAttribute('data-chat-flow-key', ROW_KEY)
+  harness.mutate({ type: 'attributes', target: recycled, attributeName: 'data-chat-flow-key' })
+  assert.equal(byClass(recycled, 'dshet-action').length, 1)
 })
 
 test('no notice banner is rendered while nothing has failed', async () => {

@@ -122,7 +122,7 @@ async function harness(options = {}) {
         case 'sessions':
           return {
             get: () => session,
-            flush: async () => {},
+            flush: options.flush ?? (async () => true),
             messageProjections: existingProjections,
             ...(options.patch === true
               ? {
@@ -394,6 +394,33 @@ test('the debug route reports what the browser half asked for', async () => {
 })
 
 // --- apply ------------------------------------------------------------------
+
+for (const [status, flush] of [
+  ['rejected', async () => false],
+  ['unconfirmed', async () => undefined],
+  ['error', async () => { throw new Error('checkpoint failed') }],
+  ['timeout', () => new Promise(() => {})],
+]) {
+  test(`POST /apply reports ${status} after an in-memory edit`, async (t) => {
+    const timer = globalThis.setTimeout
+    t.mock.method(globalThis, 'setTimeout', (fn, ms, ...args) => timer(fn, ms === 5000 ? 1 : ms, ...args))
+    let fallback = 0
+    const h = await harness({ flush, services: { sessionPersistence: { flush: async () => { fallback++ } } } })
+    try {
+      const before = h.session.seq
+      const res = await applyEdit(h.port, { sessionId: SESSION_ID, seq: 2, text: 'revision' })
+      assert.equal(res.status, 200, res.payload)
+      assert.equal(res.json.applied, true)
+      assert.equal(h.session.seq, before + 1)
+      assert.equal(res.json.flushed, false)
+      assert.equal(res.json.flushStatus, status)
+      assert.ok(res.json.flushError)
+      assert.equal(fallback, 0, 'a global flush cannot overrule a session checkpoint')
+    } finally {
+      await h.close()
+    }
+  })
+}
 
 test('POST /apply rolls the context back and admits the revised prompt', async () => {
   const h = await harness()
@@ -1736,4 +1763,3 @@ test('a file block is served verbatim when the store backs it with a host path',
     rmSync(path, { force: true })
   }
 })
-

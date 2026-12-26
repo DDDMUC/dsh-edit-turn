@@ -26,9 +26,6 @@ import { pathToFileURL } from 'node:url'
 import { loadHostLibs } from './lib/host-libs.mjs'
 import { readLog, normalizeRefs, isCheckpoint } from './compact-session.mjs'
 
-/** 上一次 `checkSeedLoad` 是否因为宿主缺少 `Session` 而跳过。 */
-let SKIPPED_LOAD = false
-
 /** 不以 `Seq` 结尾、但同样指向本会话 seq 的字段（本仓库插件自己写的）。 */
 const EXTRA_SEQ_FIELDS = new Set(['logFrom', 'logTo', 'rerunTurnEnd'])
 
@@ -148,46 +145,18 @@ function checkInbox(events) {
  * @param {object} libs - 宿主库。
  * @returns {string|null} 违规说明，通过返回 null。
  */
-function checkFormat(events, header, libs) {
+function checkFormat(events, header, libs, lastInherited) {
   // fork（isSeeded）的日志里，继承前缀以最后一条 `session/end-seed {inherited:true}` 结尾，
   // 而格式层要求"头里记的继承数"正好等于那条标记的**下标**。
-  const lastInherited = events.reduce((found, event, index) => {
-    if (event.type === 'session/end-seed' && event.data?.inherited === true) return index
-    return found
-  }, undefined)
   const inheritedEventCount = lastInherited ?? 0
   if (header.isSeeded === true && lastInherited === undefined) return 'isSeeded 的会话缺少 inherited end-seed 标记'
   if (header.isSeeded !== true && lastInherited !== undefined) return '非 fork 的会话里出现了 inherited end-seed 标记'
   try {
-    libs.formatV3ToV4.restoreReleasedV4Artifact({ header, events, inheritedEventCount }, knownEventTypes(libs))
+    libs.formatV3ToV4.restoreReleasedV4Artifact({ header, events, inheritedEventCount }, libs.session.KNOWN_SESSION_EVENT_TYPES)
     return null
   } catch (error) {
     return `${error.constructor.name}: ${error.message}`
   }
-}
-
-/**
- * 消息投影定义（目前只有 `image/offload` 一个）。
- *
- * 宿主的 `foldSurface` 遇到 `image/offload` 而没有对应投影时会直接抛
- * `requires a message projection; load its owning plugin or supply its projection
- * definition` —— 这份日志本身是完全合法的（宿主自己加载时会从已装插件里拿到
- * 投影），只是校验器必须显式把定义传进去。少传这一项，所有带图的会话都装不上。
- *
- * @param {object} libs - 宿主库。
- * @returns {Array<object>} 投影定义数组（拿不到就是空数组）。
- */
-async function loadMessageProjections() {
-  // 官方投影定义住在 `@deepseek-ai/dsh-compaction-image-offload/projection`；取不到
-  // 就返回空数组（老版本宿主没有这个子路径导出），由调用方按"没有投影"处理。
-  try {
-    const module = await import('@deepseek-ai/dsh-compaction-image-offload/projection')
-    const projection = module?.imageOffloadProjection
-    if (projection !== null && projection !== undefined) return [projection]
-  } catch {
-    // 忽略：静默降级成"没有投影"。
-  }
-  return []
 }
 
 function messageProjections(libs) {
@@ -197,33 +166,6 @@ function messageProjections(libs) {
 }
 
 /**
- * 补上本机宿主版本比校验器认识的新事件类型。
- *
- * `KNOWN_SESSION_EVENT_TYPES` 来自构建这份工具时所依赖的 `@deepseek-ai/dsh-session`
- * （0.2.1-rc.5，62 种），而应用 `app.asar` 里装的是 0.2.2-rc.5（64 种）。差的那几种
- * （实测是 `team/mode`）会让格式层报 `unknown event type`，把 5 份合法日志挡在门外。
- * 既然宿主自己认识它们，校验器就该按宿主的名单来。
- *
- * @param {object} libs - 宿主库。
- * @returns {Set<string>} 可用的类型集合。
- */
-function knownEventTypes(libs) {
-  const known = libs?.session?.KNOWN_SESSION_EVENT_TYPES
-  if (known === undefined || known === null) return undefined
-  // 宿主直接导出的集合：能改就补，不能改就拷一份再补。
-  if (typeof known.add === 'function') {
-    for (const type of EXTRA_EVENT_TYPES) {
-      if (!known.has(type)) known.add(type)
-    }
-    return known
-  }
-  return known
-}
-
-/** 比 0.2.1-rc.5 的名单多出来、而本机宿主（0.2.2-rc.5）认识的类型。 */
-const EXTRA_EVENT_TYPES = ['team/mode']
-
-/**
  * 检查项 ②：会话层（逐条准入 + 表面折叠）。
  *
  * @param {Array<object>} events - 事件数组。
@@ -231,23 +173,15 @@ const EXTRA_EVENT_TYPES = ['team/mode']
  * @returns {{ error: string|null, visible: number }} 结果与可见节点数。
  */
 function checkSession(events, libs) {
-  // 宿主的版本之间导出面并不一致：有的构建有 `foldSurface`，有的（例如
-  // dsh-session 0.3.x）没有。缺少这个函数说明"这一项没法验"，不是"这份日志
-  // 不合法"——记成失败会让任何写出结果永远过不了校验，功能表现为从来没成功过。
   const adopt = libs.session?.adoptSessionEvent
-  const fold = libs.session?.foldSurface
-  if (typeof adopt !== 'function' && typeof fold !== 'function') {
-    return { error: null, visible: 0, skipped: '宿主没有导出 adoptSessionEvent / foldSurface' }
+  const fold = libs.sessionStore?.foldSurface ?? libs.session?.foldSurface
+  if (typeof adopt !== 'function' || typeof fold !== 'function') {
+    return { error: '宿主缺少 adoptSessionEvent / foldSurface', visible: 0 }
   }
-  if (typeof adopt === 'function') {
-    try {
-      for (const event of events) adopt(structuredClone(event))
-    } catch (error) {
-      return { error: `adoptSessionEvent: ${error.message}`, visible: 0 }
-    }
-  }
-  if (typeof fold !== 'function') {
-    return { error: null, visible: 0, skipped: '宿主没有导出 foldSurface' }
+  try {
+    for (const event of events) adopt(structuredClone(event))
+  } catch (error) {
+    return { error: `adoptSessionEvent: ${error.message}`, visible: 0 }
   }
   try {
     const folded = fold(events, messageProjections(libs))
@@ -283,32 +217,25 @@ function checkTitles(events) {
  * @returns {Promise<{ ok: boolean, checks: Array<{ name: string, ok: boolean, detail: string }>, events: number, visible: number }>} 结果。
  */
 /**
- * 检查项 ⑥：用宿主的 `Session` 构造器把整份日志装一遍。
+ * 检查项 ⑥：用宿主当前的恢复校验路径重放会话及投影。
  *
  * 这一层才是加载路径本身。`assertSessionEventEnvelope` 逐条校验行信封（`time`
  * 必填）、消息形状、`assistant/message` 的 settlement 字段（`turn`/`step`/`stream`
  * 必须是数组）、表面元数据——而 ①② 拿到的是已解析的事件，全都绕过了它。实测代价：
  * 缺 `time` 的日志六项全绿、宿主报 `released v2 row 0 lacks required field time`；
  * 补上 `time` 又报 `seed assistant/message at index 9 has invalid settlement fields`。
- * 直接构造一次最省事，也不会随宿主升级而过时。
  *
  * @param {object[]} events - 事件数组（`readLog` 的原始形态，区间未展开）。
  * @param {object|null} header - 日志头部。
  * @param {object} libs - 宿主的包。
  * @returns {string|null} 违规说明，通过返回 null。
  */
-function checkSeedLoad(events, header, libs) {
-  const Session = libs?.session?.Session
-  // "宿主没导出 Session" 是没法验，不是不合法。以前返回一句话当错误，于是任何
-  // 写法都过不了校验。返回 null，用 SKIPPED_LOAD 把实话写进 detail。
-  if (typeof Session !== 'function') {
-    SKIPPED_LOAD = true
-    return null
-  }
-  const id = header?.id
-  if (typeof id !== 'string' || id === '') return null
+function checkSeedLoad(events, header, libs, inheritedEventCount) {
+  const validate = libs.sessionStore?.validateSessionLog ?? libs.session?.validateSessionLog
+  if (typeof validate !== 'function') return '宿主缺少 validateSessionLog'
+  if (typeof header?.id !== 'string' || header.id === '') return '缺少会话 id'
   try {
-    new Session(id, expandSeqRanges(events), { ...header, version: 4 }, 'restore', 0, messageProjections(libs))
+    validate(header, events, inheritedEventCount, 'restore', messageProjections(libs))
     return null
   } catch (error) {
     return String((error && error.message) || error)
@@ -325,22 +252,10 @@ function checkSeedLoad(events, header, libs) {
  * @param {object[]} events - 事件数组。
  * @returns {object[]} 展开后的副本（不改原对象）。
  */
-function expandSeqRanges(events) {
-  return events.map((event) => {
+function expandSeqRanges(events, session) {
+  return events.map((event, index) => {
     if (!Array.isArray(event.sourceEventSeqs)) return event
-    const expanded = []
-    for (const entry of event.sourceEventSeqs) {
-      if (typeof entry === 'number') {
-        expanded.push(entry)
-        continue
-      }
-      if (!Array.isArray(entry) || entry.length !== 2) {
-        expanded.push(entry)
-        continue
-      }
-      for (let seq = entry[0]; seq <= entry[1]; seq += 1) expanded.push(seq)
-    }
-    return { ...event, sourceEventSeqs: expanded }
+    return { ...event, sourceEventSeqs: session.decodeSeqRanges(event.sourceEventSeqs, index) }
   })
 }
 
@@ -411,10 +326,10 @@ function checkSurfaceHead(events) {
 function checkDecoder(events, header, libs) {
   const codec = libs?.formatV3ToV4?.releasedV4SessionFormatCodec
   if (codec === undefined || codec === null || typeof codec.createDecoder !== 'function') {
-    return '宿主没有导出格式层解码器，跳过这一项'
+    return '宿主没有导出格式层解码器'
   }
   try {
-    const decoder = codec.createDecoder({ ...header, version: 4 }, 'strict')
+    const decoder = codec.createDecoder(header, 'strict')
     const sink = { emitRun: () => {}, emitEvent: () => {} }
     for (const event of events) decoder.decodeRow(event, sink)
     decoder.finish()
@@ -425,25 +340,22 @@ function checkDecoder(events, header, libs) {
 }
 
 export async function verifyLog(logFile, options = {}) {
-  const loaded = options.libs ?? (await loadHostLibs())
-  // 消息投影（`image/offload`）必须显式传给宿主的 `foldSurface` 和 `Session`
-  // 构造，否则带图的日志一律报 `requires a message projection`。
-  const libs = loaded.messageProjections === undefined
-    ? { ...loaded, messageProjections: await loadMessageProjections() }
-    : loaded
-  const log = readLog(logFile)
+  let libs, log, events
+  try {
+    libs = options.libs ?? (await loadHostLibs())
+    log = readLog(logFile, { strict: true })
+    events = expandSeqRanges(log.events, libs.session)
+  } catch (error) {
+    return { ok: false, checks: [{ name: '校验器或日志读取', ok: false, detail: error.message }], events: 0, visible: 0 }
+  }
   // 头部原样留一份：解码器要求物理头部带 `type: "session"`，而下面几项检查用的是
   // 去掉 type 的副本。
   const rawHeader = log.header ?? null
   const { type: _type, ...header } = rawHeader ?? {}
-  // `sourceEventSeqs` 在日志里是紧凑的 `[start, end]` 区间，宿主在
-  // `decodeSeqRanges` 里展开之后才校验。整份校验都用展开后的副本，否则合法日志
-  // 会被判成 `must densely contain non-negative safe integers`（实测有 3 个会话
-  // 就是这么被误报的）。
-  const events = expandSeqRanges(log.events)
   const checks = []
-
-  const formatError = checkFormat(events, header, libs)
+  const inheritedIndex = events.findLastIndex(event => event.type === 'session/end-seed' && event.data?.inherited === true)
+  const lastInherited = inheritedIndex === -1 ? undefined : inheritedIndex
+  const formatError = checkFormat(events, header, libs, lastInherited)
   checks.push({ name: '格式层', ok: formatError === null, detail: formatError ?? '通过' })
 
   const sessionResult = checkSession(events, libs)
@@ -461,22 +373,26 @@ export async function verifyLog(logFile, options = {}) {
   const titleError = checkTitles(events)
   checks.push({ name: '标题', ok: titleError === null, detail: titleError ?? '合法' })
 
-  SKIPPED_LOAD = false
-  const loadError = checkSeedLoad(events, header, libs)
+  const loadError = checkSeedLoad(events, header, libs, lastInherited ?? 0)
   checks.push({
     name: '装载',
     ok: loadError === null,
-    detail: loadError ?? (SKIPPED_LOAD ? '宿主没有导出 Session，跳过这一项' : '宿主 Session 构造通过'),
+    detail: loadError ?? '宿主 validateSessionLog 恢复校验通过',
   })
 
   const headError = checkSurfaceHead(events)
   checks.push({ name: '表面头', ok: headError === null, detail: headError ?? '第一个表面节点是受保护的 system/message' })
 
-  const decoderError = checkDecoder(events, rawHeader, libs)
+  const decoderError = checkDecoder(log.events, rawHeader, libs)
   checks.push({ name: '解码器', ok: decoderError === null, detail: decoderError ?? '逐行解码通过' })
 
   return {
     ok: checks.every((check) => check.ok),
+    // Do not confuse a missing validator, unsupported format or an extra local
+    // policy check with evidence that the user's existing file is corrupt.
+    corruptionConfirmed: header.version === 4 && structureError !== null && decoderError !== null && loadError !== null &&
+      typeof libs.formatV3ToV4?.releasedV4SessionFormatCodec?.createDecoder === 'function' &&
+      typeof (libs.sessionStore?.validateSessionLog ?? libs.session?.validateSessionLog) === 'function',
     checks,
     events: events.length,
     visible: sessionResult.visible,

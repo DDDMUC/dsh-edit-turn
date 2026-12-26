@@ -44,8 +44,12 @@ export const RULES = {
  * @param {string} file - 日志文件路径。
  * @returns {{ events: object[], rawBytes: number, compressedBytes: number, header: object|null }}
  */
-export function readLog(file) {
+export function readLog(file, options = {}) {
   const buf = fs.readFileSync(file)
+  if (options.strict) {
+    const text = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat([...strictFrames(buf)]))
+    return parseLog(text, buf.length, true)
+  }
   const starts = frameOffsets(buf)
   let text = ''
   for (let k = 0; k < starts.length; k += 1) {
@@ -53,10 +57,35 @@ export function readLog(file) {
     try {
       text += zlib.zstdDecompressSync(buf.subarray(starts[k], end)).toString('utf8')
     } catch {
-      // 一帧坏了不该毁掉整个文件：跳过它，后面的帧照读。
+      // Only the diagnostic reader may salvage intact frames.
     }
   }
   return parseLog(text, buf.length)
+}
+
+// Node may successfully decode one frame and ignore trailing junk. Advance by
+// the bytes consumed, never by a magic pattern inside an arbitrary payload.
+function* strictFrames(buf) {
+  if (!buf.length) throw new Error('日志为空')
+  for (let offset = 0; offset < buf.length;) {
+    const { buffer, engine } = zlib.zstdDecompressSync(buf.subarray(offset), { info: true })
+    const used = engine.bytesWritten
+    if (!Number.isSafeInteger(used) || used <= 0 || used > buf.length - offset) throw new Error('无法确定日志帧长度')
+    offset += used
+    yield buffer
+  }
+}
+
+// Pin the file we planned against, not just its length. The host can open,
+// append and close again while we decode or validate, leaving no lock behind.
+export function logVersion(file) {
+  const stat = fs.lstatSync(file, { bigint: true })
+  if (!stat.isFile()) throw new Error('不是常规日志文件，未写入')
+  return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`
+}
+
+export function checkLogVersion(file, expected) {
+  if (!expected || logVersion(file) !== expected) throw new Error('日志已变化，拒绝使用过期的裁剪或还原计划')
 }
 
 /**
@@ -68,22 +97,21 @@ export function readLog(file) {
  * 分片让出就够了。
  *
  * @param {string} file - 日志文件路径。
- * @returns {Promise<{ events: object[], rawBytes: number, compressedBytes: number, header: object|null }>}
+ * @param {string} [sourceVersion] - version pinned by an earlier planning pass.
+ * @returns {Promise<{ events: object[], rawBytes: number, compressedBytes: number, header: object|null, sourceVersion: string }>}
  */
-export async function readLogAsync(file) {
+export async function readLogAsync(file, sourceVersion = logVersion(file)) {
   const buf = await fs.promises.readFile(file)
-  const starts = frameOffsets(buf)
+  checkLogVersion(file, sourceVersion)
   const parts = []
-  for (let k = 0; k < starts.length; k += 1) {
-    const end = k + 1 < starts.length ? starts[k + 1] : buf.length
-    try {
-      parts.push(zlib.zstdDecompressSync(buf.subarray(starts[k], end)))
-    } catch {
-      // 同上：坏帧跳过。
-    }
-    if (k % 64 === 63) await yieldLoop()
+  for (const part of strictFrames(buf)) {
+    parts.push(part)
+    if (parts.length % 64 === 0) await yieldLoop()
   }
-  return parseLogAsync(Buffer.concat(parts).toString('utf8'), buf.length)
+  const text = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(parts))
+  const parsed = await parseLogAsync(text, buf.length)
+  checkLogVersion(file, sourceVersion)
+  return { ...parsed, sourceVersion }
 }
 
 /** 让出一次事件循环尾巴上的活。 */
@@ -101,7 +129,7 @@ function frameOffsets(buf) {
 }
 
 /** 把拼好的 JSONL 文本拆成头部与事件。 */
-function parseLog(text, compressedBytes) {
+function parseLog(text, compressedBytes, strict = false) {
   const events = []
   let rawBytes = 0
   let header = null
@@ -111,9 +139,11 @@ function parseLog(text, compressedBytes) {
     let event
     try {
       event = JSON.parse(line)
-    } catch {
+    } catch (error) {
+      if (strict) throw error
       continue
     }
+    if (strict && header === null && event.type !== 'session') throw new Error('日志首行缺少会话头')
     if (header === null && event.type === 'session') header = event
     else events.push(event)
   }
@@ -134,16 +164,9 @@ async function parseLogAsync(text, compressedBytes) {
     cursor = end + 1
     if (line.trim() !== '') {
       rawBytes += Buffer.byteLength(line, 'utf8') + 1
-      let event
-      try {
-        event = JSON.parse(line)
-      } catch {
-        event = undefined
-      }
-      if (event !== undefined) {
-        if (header === null && event.type === 'session') header = event
-        else events.push(event)
-      }
+      const event = JSON.parse(line)
+      if (header === null && event.type === 'session') header = event
+      else events.push(event)
     }
     seen += 1
     if (seen % 2000 === 0) await yieldLoop()
@@ -1071,7 +1094,7 @@ function viewParts(events) {
     const event = bySeq.get(seq)
     const signature = event === undefined
       ? 'missing:' + seq
-      : event.type + '\u0000' + JSON.stringify(event.data === undefined || event.data === null ? null : event.data.message ?? null)
+      : event.type + '\u0000' + JSON.stringify(event.data?.message ?? event.data ?? null)
     // 会话级设置（system/developer）在 `renumber` 里会被物理搬到日志最前
     // （宿主要求表面 node 0 是系统提示词），所以它们的位置在裁剪前后必然不同。
     if (event !== undefined && (event.type === 'system/message' || event.type === 'developer/message')) system.push(signature)
@@ -1665,7 +1688,7 @@ export function keepLastWindows(events, keep) {
   // 18 MB 的日志光这一步就是好几秒。
   const survivor = events.filter((event) => keepSeq.has(event.seq)).map((event) => structuredClone(event))
   if (!sameVisible(viewParts(gateEvents), viewParts(renumber(survivor).events))) {
-    return { events, cutSeq: null, windows: windows.length, realWindows: real.length, kept: events.length, dropped: 0, frame: [] }
+    return { events: gateEvents, modelChanged: true, cutSeq: null, windows: windows.length, realWindows: real.length, kept: events.length, dropped: 0, frame: [] }
   }
   return {
     events: finalOut,
@@ -2685,8 +2708,10 @@ export function isSessionLocked(logFile) {
     const out = execFileSync('lsof', ['--', lock], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })
     const lines = out.trim().split('\n').filter((line) => line.trim() !== '' && !line.startsWith('COMMAND'))
     return lines.length > 0
-  } catch {
-    return false
+  } catch (error) {
+    // lsof exits 1 for an unheld file. Missing lsof or a failed probe is not
+    // evidence that it is safe to write.
+    return error?.status !== 1
   }
 }
 
@@ -3184,8 +3209,17 @@ export async function stageTrim(logFile, keep, options = {}) {
   if (isSessionLocked(logFile)) {
     throw new Error('会话正被宿主持有（session.lock 被打开），拒绝改动；请先关掉该会话或重启宿主')
   }
-  const original = await readLogAsync(logFile)
+  const original = await readLogAsync(logFile, options.sourceVersion)
+  if (!original.header) throw new Error('日志缺少会话头，未写入')
   const trimmed = keepLastWindows(original.events, keep)
+
+  if (trimmed.modelChanged) {
+    throw Object.assign(new Error('不需要裁：按窗口切会改变模型视图'), { code: 'MODEL_VIEW_CHANGED' })
+  }
+  // A prefix-only cleanup cannot be reported as a successful window split.
+  if (options.requireWindowCut && trimmed.cutSeq === null) {
+    throw Object.assign(new Error('不需要裁：没有无损窗口切点'), { code: 'NO_WINDOW_CUT' })
+  }
 
   // 走了「可见区域重切」兜底的会话：兜底产物**本身就是最终形态**，它的 checkpoint
   // 区间、system 链尾、goal 遮蔽、inbox 拼接都是按目标结构算好的。再跑
@@ -3207,8 +3241,9 @@ export async function stageTrim(logFile, keep, options = {}) {
     const stampFallback = new Date().toISOString().replace(/[:.]/g, '-')
     const backupFallback = `${logFile}.precompact-${stampFallback}`
     const stagingFallback = `${logFile}.staging-${stampFallback}`
-    await fs.promises.writeFile(stagingFallback, await encodeLogAsync(original.header, renamedFallback.events))
+    await fs.promises.writeFile(stagingFallback, await encodeLogAsync(original.header, renamedFallback.events), { flag: 'wx' })
     return {
+      sourceVersion: original.sourceVersion,
       staging: stagingFallback,
       backup: backupFallback,
       summary: {
@@ -3377,8 +3412,9 @@ export async function stageTrim(logFile, keep, options = {}) {
   const stamp = new Date().toISOString().replace(/[:.]/g, '-')
   const backup = `${logFile}.precompact-${stamp}`
   const staging = `${logFile}.staging-${stamp}`
-  await fs.promises.writeFile(staging, await encodeLogAsync(original.header, renamed.events))
+  await fs.promises.writeFile(staging, await encodeLogAsync(original.header, renamed.events), { flag: 'wx' })
   return {
+    sourceVersion: original.sourceVersion,
     staging,
     backup,
     summary: {
@@ -3397,17 +3433,30 @@ export async function stageTrim(logFile, keep, options = {}) {
 }
 
 /**
- * 暂存文件换到正式位置：原文件改名成备份，暂存改名成正式文件。
+ * 暂存文件换到正式位置：先复制备份，再原子替换正式文件。
  *
- * @param {{ staging: string, backup: string, summary: object }} staged - 暂存信息。
+ * @param {{ staging: string, backup: string, sourceVersion: string, summary?: object }} staged - 暂存信息。
  * @param {string} logFile - 原日志路径。
  * @returns {object} 结果摘要。
  */
 export async function commitTrim(staged, logFile) {
   // 先复制出备份再替换：两次 rename 之间崩溃会让日志短暂不存在，会话直接消失。
-  await fs.promises.copyFile(logFile, staged.backup)
-  await fs.promises.rename(staged.staging, logFile)
-  return staged.summary
+  const checkSource = () => {
+    if (isSessionLocked(logFile)) throw new Error('会话正被宿主持有（session.lock），未写入')
+    checkLogVersion(logFile, staged.sourceVersion)
+  }
+  try {
+    checkSource()
+    await fs.promises.copyFile(logFile, staged.backup, fs.constants.COPYFILE_EXCL)
+    checkSource()
+    // Do not yield to another JS writer between this check and rename. This
+    // is an optimistic guard, not a substitute for a host-held exclusive lock.
+    fs.renameSync(staged.staging, logFile)
+    return staged.summary
+  } catch (error) {
+    await fs.promises.rm(staged.staging, { force: true })
+    throw error
+  }
 }
 
 /**

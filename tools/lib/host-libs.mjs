@@ -180,6 +180,24 @@ export async function ensureHostLibs(options = {}) {
  * @returns {Promise<{ session: object, formatV3ToV4: object, formatCatalog: object, cache: string, asar: string }>} 宿主库。
  */
 export async function loadHostLibs(options = {}) {
+  // A link: plugin resolves through its checkout, where development dependencies
+  // can be older than the host. Prefer the running installation and do not fall
+  // through to another version if an installed validator cannot be loaded.
+  const desktop = process.resourcesPath && path.join(process.resourcesPath, 'app.asar', 'dsh', 'node_modules', '@deepseek-ai', 'dsh')
+  const install = process.env.DSH_INSTALL_DIR || (desktop && fs.existsSync(desktop) ? desktop : null)
+  if (install && !options.asar) {
+    if (!process.versions.electron && /\.asar[\\/]/.test(install)) {
+      throw new Error('普通 Node 无法访问 ASAR 内的宿主校验器；请用 Desktop 的 Electron Node 运行时')
+    }
+    const fromHost = createRequire(path.join(install, 'package.json'))
+    const session = fromHost('@deepseek-ai/dsh-session')
+    const sessionStore = fromHost('@deepseek-ai/dsh-session-store')
+    const formatV3ToV4 = fromHost('@deepseek-ai/dsh-session-format-v3-to-v4')
+    const { imageOffloadProjection } = fromHost('@deepseek-ai/dsh-compaction-image-offload/projection')
+    if (!imageOffloadProjection) throw new Error('宿主没有导出 imageOffloadProjection')
+    return { session, sessionStore, formatV3ToV4, messageProjections: [imageOffloadProjection],
+      cache: null, asar: null, source: `host:${install}` }
+  }
   // Inside the host the platform packages are simply there: the app's own
   // node_modules is resolvable, so importing them is both faster and the only
   // thing that works - a running app takes `app.asar` over with its asar shim,
