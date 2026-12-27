@@ -24,7 +24,7 @@
 //   node tools/repair-session.mjs ~/.dsh/sessions/<project-dir>
 import { readFileSync, writeFileSync, readdirSync } from 'node:fs'
 import { zstdCompressSync, zstdDecompressSync } from 'node:zlib'
-import { Session } from '@deepseek-ai/dsh-session'
+import { Session } from './dsh-session-compat.mjs'
 import { currentSessionMessageProjections } from '@deepseek-ai/dsh-session-format-catalog/message-projections'
 
 const dir = process.argv[2]

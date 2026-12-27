@@ -2,6 +2,11 @@
 
 ## 中文
 
+**0.6.12** —— 适配 DSH 0.4.0-rc.1。
+
+- `peerDependencies` 的 `dsh-session` / `dsh-settings` 范围补上 `^0.4.0-rc.1`，独立安装不再被兼容门禁拒绝。
+- 测试与校验工具改用 rc.1 的 `Session.fromData` / `ArraySessionData`，同时保留旧宿主 `Session.create` 回退。
+
 **0.6.11** —— 修复日志校验与长会话编辑路径，补强宿主验证覆盖。
 
 - 共享宿主校验和安全提交路径，拒绝损坏、过期或未确认的写入。

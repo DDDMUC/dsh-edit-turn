@@ -17,7 +17,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 
-import { Session, appendPluginRecord } from '@deepseek-ai/dsh-session'
+import { Session, appendPluginRecord } from '../tools/dsh-session-compat.mjs'
 import { PLUGIN_ID, PLUGIN_VERSION, apply, isProjectionUnavailable } from '../lib/index.js'
 import { PATCH_TYPE, buildPatchData } from '../lib/patch.js'
 import { foldSurface } from '../lib/index.js'

@@ -17,7 +17,7 @@
 // message) instead of the current short marker.
 //
 //   node tools/verify-surface-contract.mjs
-import { Session, appendPluginRecord } from '@deepseek-ai/dsh-session'
+import { Session, appendPluginRecord } from './dsh-session-compat.mjs'
 import { currentSessionMessageProjections } from '@deepseek-ai/dsh-session-format-catalog/message-projections'
 import {
   PLUGIN_ID,
