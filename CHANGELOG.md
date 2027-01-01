@@ -1,5 +1,9 @@
 # 更新日志 / Changelog
+**0.6.13** —— peer 范围补上 DSH 0.4.1（`0.4.1-alpha.1` 及后续 rc）。
 
+- `peerDependencies` 的 `dsh-session` / `dsh-settings` 末尾追加 `^0.4.0-alpha.1 || ^0.4.1-alpha.1`。
+- `compatibility.dshReleases` 同步加 `0.4.1-alpha.1: compatible`（展示用）。
+- 功能代码无改动（0.4.1-alpha.1 上补丁写入、编辑、重跑及宿主日志校验已实测通过）。
 ## 中文
 
 **0.6.12** —— 适配 DSH 0.4.0-rc.1。
